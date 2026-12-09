@@ -31,6 +31,23 @@ enum VAGScan {
         return allowedServices.contains(service)
     }
 
+    // MARK: - Timing
+
+    /// The adapter's own listening time for a module read: `ATST96` = 0x96 × 4 ms = 0.6 s. Only after it
+    /// has passed with no frame does the ELM327 print `NO DATA` and its `>` prompt.
+    static let adapterListenCommand = "ATST96"
+    static let adapterListen: TimeInterval = 0.6
+    /// The request going out and the `NO DATA` coming back over Bluetooth or Wi-Fi.
+    static let linkAllowance: TimeInterval = 1.0
+
+    /// How long the app waits for the prompt. It must outlast the adapter's own listening time, or every
+    /// silent address ends in an app-side timeout rather than the adapter's `NO DATA`: an empty address
+    /// then reads as a lost link, and the scan stops at the first one. That is how a 0.6 s probe against
+    /// ATST96 ended the full sweep (and the every-address scan of other makes) at its first empty address.
+    static func readDeadline(_ requested: TimeInterval) -> TimeInterval {
+        max(requested, adapterListen + linkAllowance)
+    }
+
     // MARK: - Identifiers read per module (each is a `22 <DID>`)
 
     /// The data identifiers read from every module, in order. F197 (system name) is authoritative: it is the

@@ -592,8 +592,9 @@ final class VehicleSession: ObservableObject {
                 if Task.isCancelled { break }
                 vagProgress = (i, modules.count)
                 do {
-                    // A cheap one-request probe. A sweep across empty addresses gets a short timeout; the
-                    // catalogue's known modules are given longer, because a present module may be slow.
+                    // A cheap one-request probe. An empty address costs the adapter's own listening time
+                    // (ATST96, 0.6 s) and then answers NO DATA; the app always waits past that
+                    // (`VAGScan.readDeadline`), so a silent address is skipped, never mistaken for a lost link.
                     let probe = try await a.scanModule(
                         request: module.req, reply: module.resp,
                         reads: [VAGScan.DID.systemName.request],

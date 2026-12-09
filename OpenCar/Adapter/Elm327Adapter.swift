@@ -303,7 +303,9 @@ actor Elm327Adapter {
     /// Flow control is set per the scan contract: the request header (ATSH), the receive filter (ATCRA),
     /// and a flow-control frame (ATFCSH + ATFCSD 30 00 00 + ATFCSM1) sent back to the *request* ID so a
     /// multi-frame reply is not cut off after its first frame. ATST is lengthened because a quiet module can
-    /// be slow to answer and a many-module scan should not give up on it too early. The returned array is
+    /// be slow to answer and a many-module scan should not give up on it too early; the app always waits
+    /// longer than the adapter does (`VAGScan.readDeadline`), so a silent address comes back as the
+    /// adapter's NO DATA rather than as an app-side timeout that would end the scan. The returned array is
     /// parallel to `reads`: one reassembled set of ECU responses per request, empty where the module stayed
     /// silent (which is not an error — most addresses hold nothing).
     func scanModule(request: String, reply: String, reads: [[UInt8]],
@@ -334,7 +336,7 @@ actor Elm327Adapter {
                 throw TransportError.failed("the adapter does not support CAN extended addressing (ATCEA), needed for BMW D-CAN")
             }
             _ = try await cmdRaw("ATCRA\(rxID)")
-            _ = try await cmdRaw("ATST96")
+            _ = try await cmdRaw(VAGScan.adapterListenCommand)
             // With extended addressing the flow control frame carries the module's address byte first as well.
             for at in ["ATFCSH\(txID)", "ATFCSD\(ext ?? "")300000", "ATFCSM1"] {
                 if !(try await cmdRaw(at)).contains("OK") {
@@ -347,7 +349,20 @@ actor Elm327Adapter {
                 let wait = minInterval - Date().timeIntervalSince(lastRequest)
                 if wait > 0 { try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
                 lastRequest = Date()
-                let text = try await cmdRaw(Bytes.hex(payload), timeout: timeout)
+                let text: String
+                do {
+                    text = try await cmdRaw(Bytes.hex(payload), timeout: VAGScan.readDeadline(timeout))
+                } catch TransportError.timeout(let m) {
+                    // A late answer still ends in a prompt. Collect it before anything else is sent, or every
+                    // later command (the broadcast restore, then the live poll) reads the previous one's reply.
+                    // No prompt even then: the link is gone, and the scan stops as before.
+                    guard let late = try? await stream.readUntil(elmPrompt, timeout: VAGScan.readDeadline(0)) else {
+                        throw TransportError.timeout(m)
+                    }
+                    text = Bytes.asciiString(late)
+                    log.log(.rx, "(late) " + text.replacingOccurrences(of: "\r", with: " ")
+                        .trimmingCharacters(in: .whitespacesAndNewlines))
+                }
                 do {
                     out.append(try Elm327.parseCanReply(Elm327.cleanLines(text), headerLen: headerLen, extRx: extRx))
                 } catch is ElmError {

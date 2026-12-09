@@ -110,6 +110,18 @@ final class VAGScanTests: XCTestCase {
         XCTAssertEqual(sweep.first { $0.req == "757" }?.resp, "7C1")  // 0x757 + 0x6A
     }
 
+    /// The sweep's 0.6 s probe used to be the app's whole wait, while ATST96 makes the adapter itself listen
+    /// 0.6 s before NO DATA: the first empty address timed out on the app side and ended the scan.
+    func testReadDeadlineOutlastsAdapterListening() {
+        XCTAssertEqual(VAGScan.adapterListenCommand, "ATST96")
+        XCTAssertEqual(VAGScan.adapterListen, Double(0x96) * 0.004, accuracy: 0.0001)
+        for requested in [0, 0.6, 1.5, 2.0] {
+            XCTAssertGreaterThan(VAGScan.readDeadline(requested), VAGScan.adapterListen + 0.5)
+            XCTAssertGreaterThanOrEqual(VAGScan.readDeadline(requested), requested)
+        }
+        XCTAssertEqual(VAGScan.readDeadline(2.0), 2.0)  // the body reads keep their longer wait
+    }
+
     // MARK: - Identity decoding (scan2.out)
 
     func testIdentityFields() throws {
