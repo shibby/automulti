@@ -479,11 +479,10 @@
 "MODULE_SCAN" = "Module scan";
 "MODULE_SCAN_TAB" = "Modules";
 "VAG_SCAN_ALL" = "Scan all modules";
-"VAG_SCAN_SWEEP" = "Full sweep (slow)";
 "VAG_SCANNING" = "Scanning…";
 "VAG_SCAN_PROGRESS" = "address %1$d of %2$d";
 "VAG_SCAN_SUMMARY" = "%1$d addresses scanned, %2$d modules answered";
-"VAG_SCAN_NOTE" = "Reads the manufacturer's control modules — ABS, airbag, cluster, doors, radar and more — at their own CAN addresses: each one's identity, part and software numbers, coding and fault memory. Read-only (UDS services 22 and 19); it never writes, unlocks or clears. The full sweep tries every address and is much slower.";
+"VAG_SCAN_NOTE" = "Reads the manufacturer's control modules — ABS, airbag, cluster, doors, radar and more — at their own CAN addresses: each one's identity, part and software numbers, coding and fault memory. Every address is asked (the known modules first, then 7E0–7E7 and 700–775), so a scan takes a few minutes. Read-only (UDS services 22 and 19); it never writes, unlocks or clears.";
 "VAG_SYSTEM_NAME" = "System name";
 "VAG_SYSTEM_UNREADABLE" = "the module answered but did not give its name";
 "VAG_PART_NUMBER" = "Part number";
@@ -497,6 +496,9 @@
 "VAG_MODULE_FAULTS" = "fault memory";
 "VAG_NO_FAULTS" = "The module reported no faults.";
 "VAG_FAULTS_NOT_OFFERED" = "This module did not offer fault memory (service 19).";
+"VAG_FAULTS_NOT_TESTED" = "%d tests not yet run (not faults)";
+"VAG_READ_INCOMPLETE" = "Read incomplete";
+"VAG_READ_INCOMPLETE_NOTE" = "the module gave its identity, then a later read (coding or fault memory) failed";
 
 /* Coding tools (offline) */
 "CODING_TOOLS" = "Coding tools";

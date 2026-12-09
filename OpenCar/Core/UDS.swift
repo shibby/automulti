@@ -101,6 +101,15 @@ enum UDS {
     /// which is what "archived or active" needs.
     static let readByStatusMask: [UInt8] = [0x19, 0x02, 0xFF]
 
+    /// The status bits that make a record a fault: testFailed, pendingDTC, confirmedDTC,
+    /// testFailedSinceLastClear. A record with none of them only says a test has not run yet (0x10/0x40/0x50).
+    static let faultBits: UInt8 = 0x2D
+
+    /// reportDTCByStatusMask asking only for faults. With 0xFF a module also lists every test that has not
+    /// run: a real A3 8Y's gateway returned 115 such records and its infotainment 529, nearly all status 0x50,
+    /// against 13 real faults in the whole car.
+    static let readFaults: [UInt8] = [0x19, 0x02, faultBits]
+
     /// Decodes a positive response: `59 02 <availability mask> [3 DTC bytes + 1 status byte]…`
     static func faults(_ payload: [UInt8], ecu: String) throws -> [UDSFault] {
         guard payload.count >= 3 else { throw ObdError.unexpected("UDS reply too short") }

@@ -67,16 +67,11 @@ struct ModuleScanView: View {
                 Button("Cancel") { session.cancelVAGScan() }
                     .buttonStyle(SecondaryButton())
             } else {
-                // Reading the modules is the point, so it is the filled button; the full 0x700–0x7DF sweep
-                // costs far more bus time and is the deliberate second choice.
-                Button("VAG_SCAN_ALL") { session.runVAGScan(sweep: false) }
+                // One scan asks every address on every make (the VW-group plan includes what the separate full
+                // sweep used to try), so there is no second, slower button.
+                Button("VAG_SCAN_ALL") { session.runVAGScan() }
                     .buttonStyle(PrimaryButton())
                     .disabled(!session.isLive)
-                if !session.vagOtherMake {  // another make's scan already tries every standard address
-                    Button("VAG_SCAN_SWEEP") { session.runVAGScan(sweep: true) }
-                        .buttonStyle(SecondaryButton())
-                        .disabled(!session.isLive)
-                }
             }
         }
         .inset()
@@ -130,6 +125,11 @@ struct VAGModuleCard: View {
                     if let addr = module.vagAddress {
                         Hairline()
                         DataRow(label: "VAG_ADDRESS", value: addr, ours: true)
+                    }
+                    if let error = module.readError {
+                        Hairline()
+                        DataRow(label: "VAG_READ_INCOMPLETE", value: error, tone: Theme.inkSecondary,
+                                note: String(localized: "VAG_READ_INCOMPLETE_NOTE"), ours: true)
                     }
                 }
             }
@@ -220,6 +220,14 @@ struct VAGModuleCard: View {
                         }
                     }
                 }
+            }
+            // Records with no fault bit set: tests the module has not run yet. Counted, never listed as faults.
+            if module.faultsRead && module.notTested > 0 {
+                Text(String(format: String(localized: "VAG_FAULTS_NOT_TESTED"), module.notTested))
+                    .font(.text(.footnote))
+                    .foregroundStyle(Theme.inkTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .inset()
             }
         }
     }

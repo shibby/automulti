@@ -479,11 +479,10 @@
 "MODULE_SCAN" = "Modül taraması";
 "MODULE_SCAN_TAB" = "Modüller";
 "VAG_SCAN_ALL" = "Tüm modülleri tara";
-"VAG_SCAN_SWEEP" = "Tam süpürme (yavaş)";
 "VAG_SCANNING" = "Taranıyor…";
 "VAG_SCAN_PROGRESS" = "%2$d adresten %1$d.";
 "VAG_SCAN_SUMMARY" = "%1$d adres tarandı, %2$d modül cevap verdi";
-"VAG_SCAN_NOTE" = "Üreticinin kontrol modüllerini — ABS, airbag, gösterge, kapılar, radar ve diğerleri — kendi CAN adreslerinde okur: her birinin kimliği, parça ve yazılım numaraları, kodlaması ve arıza hafızası. Salt okunur (UDS servis 22 ve 19); hiçbir şey yazmaz, kilit açmaz, kod silmez. Tam süpürme her adresi dener ve çok daha yavaştır.";
+"VAG_SCAN_NOTE" = "Üreticinin kontrol modüllerini — ABS, airbag, gösterge, kapılar, radar ve diğerleri — kendi CAN adreslerinde okur: her birinin kimliği, parça ve yazılım numaraları, kodlaması ve arıza hafızası. Her adres sorulur (önce bilinen modüller, sonra 7E0–7E7 ve 700–775), bu yüzden tarama birkaç dakika sürer. Salt okunur (UDS servis 22 ve 19); hiçbir şey yazmaz, kilit açmaz, kod silmez.";
 "VAG_SYSTEM_NAME" = "Sistem adı";
 "VAG_SYSTEM_UNREADABLE" = "modül cevap verdi ama adını vermedi";
 "VAG_PART_NUMBER" = "Parça numarası";
@@ -497,6 +496,9 @@
 "VAG_MODULE_FAULTS" = "arıza hafızası";
 "VAG_NO_FAULTS" = "Modül hiç arıza bildirmedi.";
 "VAG_FAULTS_NOT_OFFERED" = "Bu modül arıza hafızası (servis 19) sunmadı.";
+"VAG_FAULTS_NOT_TESTED" = "%d test henüz çalışmadı (arıza değil)";
+"VAG_READ_INCOMPLETE" = "Okuma eksik";
+"VAG_READ_INCOMPLETE_NOTE" = "modül kimliğini verdi, sonraki bir okuma (kodlama ya da arıza hafızası) başarısız oldu";
 
 /* Kodlama araçları (çevrimdışı) */
 "CODING_TOOLS" = "Kodlama araçları";

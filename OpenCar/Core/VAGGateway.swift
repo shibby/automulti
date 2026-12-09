@@ -1,5 +1,10 @@
 import Foundation
 
+/// NOT USED BY THE SCAN: on a real A3 8Y (2024) this bitmap listed 28 ids, only 5 of them answered, and the
+/// cluster, ABS, airbag and infotainment (714/713/715/773) were not in it. Our reading of the list is wrong for
+/// at least that car, so the VW scan asks every address instead (`VAGCatalog.fullPlan`). Kept, with its tests,
+/// for the record — as on the desktop.
+///
 /// The gateway installation list: the gateway (address 19, request 710 / reply 77A) knows which control units
 /// the car was built with. DID 2A26 (fallback 04A3) is a bitmap; bit n, LSB first, byte by byte, is a control
 /// unit at request id 0x700 + n. Reading it first turns a probe of every catalogue address into exactly the

@@ -68,9 +68,10 @@ enum VAGScan {
         var request: [UInt8] { [0x22, UInt8(rawValue >> 8), UInt8(rawValue & 0xFF)] }
     }
 
-    /// Service 0x19 sub-function 0x02, reportDTCByStatusMask, mask 0xFF — every stored code whatever its
-    /// state. Shared with the standard-range reader in `UDS`.
-    static let dtcRequest: [UInt8] = UDS.readByStatusMask
+    /// Service 0x19 sub-function 0x02, reportDTCByStatusMask, mask 0x2D — faults only (`UDS.readFaults`).
+    static let dtcRequest: [UInt8] = UDS.readFaults
+    /// Mask 0xFF, sent only when a module refuses 0x2D (`7F 19 xx`); its answer is filtered to the same bits.
+    static let dtcRequestAll: [UInt8] = UDS.readByStatusMask
 
     // MARK: - Response classification
 
@@ -177,6 +178,41 @@ enum VAGScan {
         }
         return (false, [])
     }
+
+    /// The decoded records split into real faults (a status bit of 0x2D set) and the count of records that
+    /// only say a test has not run yet. Those are not faults and are shown only as a count.
+    static func realFaults(_ responses: [EcuResponse]) -> (read: Bool, faults: [UDSFault], notTested: Int) {
+        let all = faults(responses)
+        let real = all.faults.filter { $0.status.raw & UDS.faultBits != 0 }
+        return (all.read, real, all.faults.count - real.count)
+    }
+
+    /// The module refused the fault read (`7F 19 <nrc>`, not "response pending") and answered nothing usable:
+    /// then the 0xFF mask is tried.
+    static func faultReadRefused(_ responses: [EcuResponse]) -> Bool {
+        guard !faults(responses).read else { return false }
+        return responses.contains { p in
+            p.payload.count >= 3 && p.payload[0] == 0x7F && p.payload[1] == 0x19 && p.payload[2] != 0x78
+        }
+    }
+
+    // MARK: - Names a module gives itself
+
+    /// Door modules sit on different request ids per platform (a 2024 A3 8Y: 74A = TSG FS, 74B = TSG BFS,
+    /// 73E = TSG HFS, 73F = TSG HBFS, where the MQB catalogue names 73E the driver's door). The module's own
+    /// F197 name says which door it is, so it wins over the catalogue. TSG = Türsteuergerät; FS / BFS = driver /
+    /// front passenger side; H = rear. Same table as the desktop engine.
+    static let systemNames: [String: (en: String, tr: String)] = [
+        "TSG FS": ("Door, driver", "Kapı, sürücü"),
+        "TSG BFS": ("Door, front passenger", "Kapı, ön yolcu"),
+        "TSG HFS": ("Door, rear (driver side)", "Kapı, arka (sürücü tarafı)"),
+        "TSG HBFS": ("Door, rear (passenger side)", "Kapı, arka (yolcu tarafı)"),
+    ]
+
+    static func named(bySystemName name: String?) -> (en: String, tr: String)? {
+        guard let name else { return nil }
+        return systemNames[name.split(whereSeparator: \.isWhitespace).joined(separator: " ").uppercased()]
+    }
 }
 
 /// Everything one module reported, decoded. The authoritative identity is `systemName` (DID F197), stated by
@@ -206,6 +242,11 @@ struct VAGModuleResult: Identifiable, Equatable {
     var environments: [String: FaultEnvironment] = [:]
     /// Read as a VW-group unit (coding 0600, named bits, fault environment). False on another make's generic scan.
     var vw: Bool = true
+    /// Records the module listed with no fault bit set: tests that have not run yet. Not faults; a count only.
+    var notTested: Int = 0
+    /// Set when the identity was read but a later read (coding, fault memory) failed: the module is kept and
+    /// this says what went wrong, instead of the module vanishing from the result.
+    var readError: String? = nil
 
     var id: String { req }
 

@@ -106,7 +106,8 @@ final class VAGScanTests: XCTestCase {
 
     func testSweepAddressing() {
         let sweep = VAGCatalog.sweep()
-        XCTAssertEqual(sweep.count, 0x7DF - 0x700 + 1)
+        XCTAssertEqual(sweep.count, 0x775 - 0x700 + 1)  // replies stay within 0x76A–0x7DF (11-bit)
+        XCTAssertEqual(sweep.last?.resp, "7DF")
         XCTAssertEqual(sweep.first { $0.req == "757" }?.resp, "7C1")  // 0x757 + 0x6A
     }
 

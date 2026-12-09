@@ -82,6 +82,13 @@ final class VAGKnowledgeTests: XCTestCase {
         XCTAssertEqual(unknown.platform, "mqb")
         XCTAssertTrue(unknown.platformInferred)
         XCTAssertThrowsError(try d.decode("WVWZZZAUZHW00081O"))
+        // A real 2024 A3 8Y: its VIN carries model code GY, not 8Y.
+        let a3 = try d.decode("WAUZZZGYXRA071921", referenceYear: 2026)
+        XCTAssertEqual(a3.model, "A3 8Y")
+        XCTAssertEqual(a3.platform, "mqb")
+        XCTAssertFalse(a3.platformInferred)
+        XCTAssertEqual(a3.modelYear, 2024)
+        XCTAssertEqual(a3.checkDigit, .valid)
     }
 
     func testScanFamilyFromVIN() throws {

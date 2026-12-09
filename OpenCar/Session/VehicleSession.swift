@@ -548,13 +548,15 @@ final class VehicleSession: ObservableObject {
     /// No VIN read keeps the VW-group scan, as before.
     var vagOtherMake: Bool { ScanFamily.of(vin: vin).map { $0 != .vag } ?? false }
 
-    /// Runs the manufacturer (VAG) module scan: for each module in the catalogue (or, when `sweep` is set,
-    /// every address in 0x700–0x7DF), probe `22 F197` to see whether anything is there, and if so read its
-    /// identity, part/software/hardware numbers, VIN, coding and fault memory. Read-only throughout — only
-    /// services 0x22 and 0x19 are sent, enforced both here (`VAGScan`) and on the wire
-    /// (`Elm327Adapter.scanModule`). Results stream in as each module completes, and the scan can be
-    /// cancelled; the poll is paused while it runs so the two do not fight over the one serial line.
-    func runVAGScan(sweep: Bool = false) {
+    /// Runs the manufacturer module scan. A VW-group car (or one whose VIN was not read) is asked at every
+    /// address — the catalogue first, with names, then 7E0–7E7 (reply +8) and 0x700–0x775 (reply +0x6A)
+    /// (`VAGCatalog.fullPlan`); another make at every standard address, a BMW over D-CAN. Each module is probed
+    /// with `22 F197`, and one that answers has its identity, part/software/hardware numbers, VIN, coding and
+    /// faults (19 02 2D) read by `VAGModuleScan.scanOne`. Read-only throughout — only services 0x22 and 0x19
+    /// are sent, enforced both in `VAGScan` and on the wire (`Elm327Adapter.scanModule`). Results stream in as
+    /// each module completes, and the scan can be cancelled; the poll is paused while it runs so the two do not
+    /// fight over the one serial line.
+    func runVAGScan() {
         guard let a = adapter, isLive, vagApplicable, !vagScanning else { return }
         vagScanning = true
         vagScanRan = true
@@ -563,81 +565,33 @@ final class VehicleSession: ObservableObject {
         pollPaused = true
 
         // Identity (F187/F189/F191/F190/F197) and 19 02 are ISO 14229 standard: any make can be read. A VW-group car
-        // also gets its catalogue, the gateway list, coding and the fault environment.
+        // also gets its catalogue names, coding and the fault environment.
         let vw = !vagOtherMake
-        let catalogue = ScanFamily.of(vin: vin) == .bmw ? VAGCatalog.bmwDCAN()
-            : !vw ? VAGCatalog.generic() : (sweep ? VAGCatalog.sweep() : vagCatalog.modules)
-        let wide = sweep || !vw
         let known = vagCatalog.modules
-        // F197 is read in the probe; these are the rest, in display order, plus the fault-memory read.
-        let bodyDIDs: [VAGScan.DID] = vw ? [.partNumber, .software, .hardware, .vin, .coding]
-                                          : [.partNumber, .software, .hardware, .vin]
-        let reads = bodyDIDs.map(\.request) + [VAGScan.dtcRequest]
-        vagProgress = (0, catalogue.count)
+        let modules = ScanFamily.of(vin: vin) == .bmw ? VAGCatalog.bmwDCAN()
+            : !vw ? VAGCatalog.generic() : VAGCatalog.fullPlan(known)
+        let named = Set(known.map(\.req))
+        vagProgress = (0, modules.count)
 
         vagScanTask = Task { @MainActor in
-            var modules = catalogue
-            // Ask the gateway which control units the car was built with (read-only 22 2A26 / 04A3) and scan
-            // exactly those. No list, or an empty one, keeps the catalogue; the full sweep never uses the list.
-            if vw, !sweep,
-               let answers = try? await a.scanModule(request: VAGGateway.request, reply: VAGGateway.reply,
-                                                     reads: VAGGateway.listDIDs.map(\.request), timeout: 1.5),
-               let ids = VAGGateway.listed(from: answers) {
-                modules = VAGGateway.plan(listed: ids, catalog: known)
-                vagProgress = (0, modules.count)
-                log.record(.info, "gateway lists \(ids.count) control units")
-            }
             var present = 0
             for (i, module) in modules.enumerated() {
                 if Task.isCancelled { break }
                 vagProgress = (i, modules.count)
                 do {
-                    // A cheap one-request probe. An empty address costs the adapter's own listening time
-                    // (ATST96, 0.6 s) and then answers NO DATA; the app always waits past that
-                    // (`VAGScan.readDeadline`), so a silent address is skipped, never mistaken for a lost link.
-                    let probe = try await a.scanModule(
-                        request: module.req, reply: module.resp,
-                        reads: [VAGScan.DID.systemName.request],
-                        timeout: wide ? 0.6 : 1.5)
-                    let systemName = VAGScan.classify(probe[0], did: .systemName)
-                    guard VAGScan.isPresent(systemName) else { continue }
-
-                    let answers = try await a.scanModule(
-                        request: module.req, reply: module.resp, reads: reads, timeout: 2.0)
-                    func outcome(_ did: VAGScan.DID) -> VAGScan.DIDOutcome {
-                        guard let idx = bodyDIDs.firstIndex(of: did) else { return .silent }
-                        return VAGScan.classify(answers[idx], did: did)
+                    // An empty address costs the adapter's own listening time (ATST96, 0.6 s) and then answers
+                    // NO DATA; the app always waits past that (`VAGScan.readDeadline`), so a silent address is
+                    // skipped, never mistaken for a lost link. A catalogue module is given longer, as it may be slow.
+                    let result = try await VAGModuleScan.scanOne(
+                        module, vw: vw, probeTimeout: named.contains(module.req) ? 1.5 : 0.6
+                    ) { m, reads, timeout in
+                        try await a.scanModule(request: m.req, reply: m.resp, reads: reads, timeout: timeout)
                     }
-                    let dtc = VAGScan.faults(answers[bodyDIDs.count])
-                    // Fault environment (read-only 19 06 per fault): one probe first, so a module that does not
-                    // offer it costs one timeout rather than one per fault; the rest in a single exchange.
-                    var environments: [String: FaultEnvironment] = [:]
-                    let withBytes: [(String, [UInt8])] = !vw ? [] :
-                        dtc.faults.prefix(16).compactMap { f in VAGTools.hexBytes(f.raw).map { (f.raw, $0) } }
-                    if let first = withBytes.first,
-                       let probeEnv = try? await a.scanModule(request: module.req, reply: module.resp,
-                                                              reads: [FaultEnvironment.request(dtc: first.1)], timeout: 1.5),
-                       let env = FaultEnvironment.from(probeEnv[0], dtc: first.1) {
-                        environments[first.0] = env
-                        let rest = Array(withBytes.dropFirst())
-                        if !rest.isEmpty, let more = try? await a.scanModule(
-                            request: module.req, reply: module.resp,
-                            reads: rest.map { FaultEnvironment.request(dtc: $0.1) }, timeout: 1.5) {
-                            for (i, f) in rest.enumerated() where i < more.count {
-                                if let e = FaultEnvironment.from(more[i], dtc: f.1) { environments[f.0] = e }
-                            }
-                        }
+                    guard let result else { continue }
+                    if let e = result.readError {
+                        log.record(.error, "module \(module.req): identity read, then \(e)")
                     }
-                    vagModules.append(VAGModuleResult(
-                        req: module.req, resp: module.resp, vagAddress: module.vagAddress,
-                        friendlyName: module.name, friendlyNameTR: module.nameTR,
-                        systemName: VAGScan.text(systemName),
-                        partNumber: VAGScan.text(outcome(.partNumber)),
-                        software: VAGScan.text(outcome(.software)),
-                        hardware: VAGScan.text(outcome(.hardware)),
-                        vin: VAGScan.text(outcome(.vin)),
-                        coding: VAGScan.coding(outcome(.coding)),
-                        faults: dtc.faults, faultsRead: dtc.read, environments: environments, vw: vw))
+                    vagModules.append(result)
                     present += 1
                 } catch is CancellationError {
                     break
@@ -655,7 +609,7 @@ final class VehicleSession: ObservableObject {
                     vagNote = String(format: String(localized: "VAG_SCAN_SUMMARY"), modules.count, present)
                 }
             }
-            log.record(.info, "VAG module scan: \(present) module(s) answered of \(modules.count) addresses")
+            log.record(.info, "module scan: \(present) module(s) answered of \(modules.count) addresses")
             pollPaused = false
             vagScanning = false
         }

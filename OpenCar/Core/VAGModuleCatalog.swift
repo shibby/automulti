@@ -120,11 +120,12 @@ struct VAGCatalog: Decodable, Equatable {
         }
     }
 
-    /// Every physical address in the VAG proprietary range, each paired with its `req + 0x6A` reply, for the
-    /// optional full sweep. Deliberately the whole 0x700–0x7DF span the spec names, including addresses the
-    /// catalogue does not list; the ones with nothing behind them simply stay silent.
+    /// Every request id in the VAG proprietary band, each paired with its `req + 0x6A` reply. 0x700–0x775, not
+    /// the 0x700–0x7DF the spec text names: above 0x775 the reply lands on the OBD band (0x7E0+), and above
+    /// 0x795 past the 11-bit limit (0x7FF), so those requests could never be answered. The real A3 8Y capture
+    /// swept 0x700–0x775 too; same band as the desktop engine.
     static func sweep() -> [VAGModule] {
-        (0x700...0x7DF).map { req in
+        (0x700...0x775).map { req in
             VAGModule(
                 req: String(format: "%03X", req),
                 resp: String(format: "%03X", req + 0x6A),
@@ -133,5 +134,31 @@ struct VAGCatalog: Decodable, Equatable {
                 nameTR: "Adres \(String(format: "%03X", req))",
                 obdRange: false)
         }
+    }
+
+    /// The OBD band 7E0–7E7 (engine, gearbox, … answer on req + 8), outside the proprietary band.
+    static func obdBand() -> [VAGModule] {
+        (0x7E0...0x7E7).map { req in
+            VAGModule(
+                req: String(format: "%03X", req),
+                resp: String(format: "%03X", req + 8),
+                vagAddress: nil,
+                name: "Address \(String(format: "%03X", req))",
+                nameTR: "Adres \(String(format: "%03X", req))",
+                obdRange: true)
+        }
+    }
+
+    /// The VW-group scan: every address, named where the catalogue knows it. The catalogue first, whole, then
+    /// every other request id of the OBD band and the proprietary band. It no longer narrows itself to the
+    /// gateway's installation list: on a real A3 8Y (2024) that list named 28 ids, only 5 of them answered, and
+    /// the cluster, ABS, airbag and infotainment (714/713/715/773) were not in it.
+    static func fullPlan(_ catalogue: [VAGModule]) -> [VAGModule] {
+        var pairs = Set<String>()
+        var out: [VAGModule] = []
+        for m in catalogue where pairs.insert(m.req + "/" + m.resp).inserted { out.append(m) }
+        var seen = Set(out.map(\.req))
+        for m in obdBand() + sweep() where seen.insert(m.req).inserted { out.append(m) }
+        return out
     }
 }
