@@ -135,6 +135,11 @@ final class VehicleSession: ObservableObject {
     /// whether the shared payload carries a (possibly empty) `modules` array.
     private var vagScanRan = false
     private var vagScanTask: Task<Void, Never>?
+    /// Signals learned on the desktop, watched live: text by `LearnedSignal.id`.
+    @Published private(set) var signalValues: [String: String] = [:]
+    @Published private(set) var watchingSignals = false
+    @Published private(set) var signalNote: String?
+    private var signalTask: Task<Void, Never>?
     private let vagCatalog = VAGCatalog.bundled()
     /// Reply headers that answered anything during discovery.
     private var respondingECUs: Set<String> = []
@@ -198,6 +203,11 @@ final class VehicleSession: ObservableObject {
         vagProgress = nil
         vagNote = nil
         vagScanRan = false
+        signalTask?.cancel()
+        signalTask = nil
+        signalValues = [:]
+        watchingSignals = false
+        signalNote = nil
         respondingECUs = []
         vehicleFacts = VehicleIdentity()
         // Both of these describe the thing just unplugged, and a result from the last adapter shown
@@ -1052,7 +1062,7 @@ final class VehicleSession: ObservableObject {
     /// (`Elm327Adapter.scanModule`). Results stream in as each module completes, and the scan can be
     /// cancelled; the poll is paused while it runs so the two do not fight over the one serial line.
     func runVAGScan(sweep: Bool = false) {
-        guard let a = adapter, isLive, vagApplicable, !vagScanning else { return }
+        guard let a = adapter, isLive, vagApplicable, !vagScanning, !watchingSignals else { return }
         vagScanning = true
         vagScanRan = true
         vagModules = []
@@ -1219,10 +1229,10 @@ final class VehicleSession: ObservableObject {
     /// its identification DIDs and fault memory. Read-only: 22 and 19 only.
     private func runBMWScan(_ a: Elm327Adapter) {
         let all = BMWScan.addresses
-        // The BMW catalogue (PSdZData) names each address for the chassis code the user typed (G20 -> S18A);
-        // without one the community table's typical role stays the label.
+        // The BMW catalogue (PSdZData) names each address for the series the car gives, else for the typed chassis
+        // code (G20 -> S18A); without either the community table's typical role stays the label.
         let catalog = BMWCatalog.bundled
-        let series = catalog?.series(forChassis: UserDefaults.standard.string(forKey: BMWCatalog.chassisKey))
+        UserDefaults.standard.removeObject(forKey: BMWCatalog.readSeriesKey)  // may be another car's
         vagProgress = (0, all.count)
         vagScanTask = Task { @MainActor in
             defer {
@@ -1250,6 +1260,22 @@ final class VehicleSession: ObservableObject {
                 vagProgress = (i, all.count + present.count)
             }
             log.record(.info, "BMW sweep: \(present.count) module(s) at \(present.map { String(format: "%02X", $0) }.joined(separator: " "))")
+
+            // The gateway's I-level names the series. A clone that loses multi-frame answers leaves it unread.
+            if let catalog {
+                for addr in BMWCatalog.gatewayAddresses where present.contains(addr) && !Task.isCancelled {
+                    let hex = String(format: "%02X", addr)
+                    guard let answers = try? await a.scanModule(request: "6F1:\(hex)", reply: "6\(hex):F1",
+                                                                reads: [BMWCatalog.iLevelRequest], timeout: 1.0),
+                          let p = answers[0].map(\.payload).first(where: { $0.starts(with: [0x62, 0x10, 0x0B]) }),
+                          let read = BMWCatalog.series(fromILevels: Array(p.dropFirst(3)), known: Set(catalog.series.keys))
+                    else { continue }
+                    UserDefaults.standard.set(read, forKey: BMWCatalog.readSeriesKey)
+                    log.record(.info, "BMW series from the car: \(read)")
+                    break
+                }
+            }
+            let series = BMWCatalog.currentSeries
 
             // 2. Identification and fault memory of each module found.
             let reads = BMWScan.DID.allCases.map(\.request) + [VAGScan.dtcRequest]
@@ -1305,6 +1331,53 @@ final class VehicleSession: ObservableObject {
             }
             log.record(.info, "BMW module scan: \(vagModules.count) module(s) read")
         }
+    }
+
+    /// Reads the learned signals again and again until stopped. Only `22 <DID>` is built here; signals that share a
+    /// DID share its request, and a control unit's requests go out in one exchange.
+    func watchSignals(_ signals: [LearnedSignal]) {
+        guard let a = adapter, isLive, !vagScanning, !watchingSignals, !pollPaused, !signals.isEmpty else { return }
+        watchingSignals = true
+        signalNote = nil
+        signalValues = [:]
+        pollPaused = true
+        let units = Dictionary(grouping: signals, by: \.ecu).sorted { $0.key < $1.key }.map(\.value)
+        signalTask = Task { @MainActor in
+            var failures = 0
+            while !Task.isCancelled, isLive, failures < 3 {
+                for unit in units where !Task.isCancelled {
+                    let dids = Array(Set(unit.map(\.did))).sorted()
+                    let reads = dids.map { [0x22, UInt8($0 >> 8), UInt8($0 & 0xFF)] }
+                    do {
+                        let answers = try await a.scanModule(request: unit[0].address.request, reply: unit[0].address.reply,
+                                                             reads: reads, timeout: 0.5)
+                        if Task.isCancelled { break }
+                        failures = 0
+                        for s in unit {
+                            guard let i = dids.firstIndex(of: s.did) else { continue }
+                            signalValues[s.id] = s.data(in: answers[i]).flatMap(s.decode.text)
+                        }
+                    } catch {
+                        failures += 1
+                        if !Task.isCancelled { signalNote = error.localizedDescription }
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(300))
+            }
+            // Stopped from outside: `stopWatchingSignals` (or a new connection) has already reset the state.
+            if !Task.isCancelled {
+                watchingSignals = false
+                pollPaused = false
+            }
+        }
+    }
+
+    func stopWatchingSignals() {
+        guard watchingSignals else { return }
+        signalTask?.cancel()
+        signalTask = nil
+        watchingSignals = false
+        pollPaused = false
     }
 
     /// Stops a running scan. The in-flight adapter call restores broadcast addressing itself.

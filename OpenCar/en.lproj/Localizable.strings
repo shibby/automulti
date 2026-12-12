@@ -761,3 +761,13 @@
 "BMW_CHASSIS_SERIES" = "BMW catalogue: series %@. Each address is labelled with its ECU name; where several generations share an address they are listed as candidates.";
 "BMW_CATALOG_NAME_NOTE" = "Name from the BMW catalogue (PSdZData) for this chassis code. Where several generations share the address, all are listed — the module does not say which one it is.";
 "BMW_CHASSIS_HINT" = "Enter the chassis code (e.g. G20, F30) to label each address with its BMW ECU name.";
+
+/* Signals learned on the desktop, and the BMW series read from the car */
+"BMW_SERIES_FROM_CAR" = "BMW series read from the car: %@. Each address is labelled with its ECU name.";
+"LEARNED_SIGNALS" = "Learned signals";
+"LEARNED_SIGNALS_HINT" = "Doors, locks, lights and more, found with the Signal finder of the AutoMulti desktop app. Export them there and import the file here.";
+"LEARNED_SIGNALS_UNVERIFIED" = "Learned on a car of this series. Check each one once on this car before relying on it.";
+"LEARNED_SIGNALS_WATCH" = "Watch live";
+"LEARNED_SIGNALS_STOP" = "Stop";
+"LEARNED_SIGNALS_IMPORT" = "Import signals";
+"LEARNED_SIGNALS_BAD_FILE" = "This is not an AutoMulti signal file.";

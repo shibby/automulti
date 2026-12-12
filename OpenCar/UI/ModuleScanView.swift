@@ -21,6 +21,8 @@ struct ModuleScanView: View {
     }
     /// BMW chassis code (G20, F30, …): picks the series in the BMW catalogue so each address gets its ECU names.
     @AppStorage(BMWCatalog.chassisKey) private var bmwChassis = ""
+    /// The series the car itself gave in the last scan; the typed code is only needed without it.
+    @AppStorage(BMWCatalog.readSeriesKey) private var bmwSeriesRead = ""
 
     var body: some View {
         ScreenScroll {
@@ -52,6 +54,8 @@ struct ModuleScanView: View {
                 if let note = session.clearNote {
                     Banner(message: note, tone: Theme.inkSecondary, icon: "eraser.fill").inset()
                 }
+
+                LearnedSignalsPanel()
 
                 ForEach(session.vagModules) { module in
                     if let info = module.bmw {
@@ -95,6 +99,9 @@ struct ModuleScanView: View {
 
     /// Which BMW series the typed chassis code selects, or how to get names when it selects none.
     private var bmwSeriesNote: String {
+        if !bmwSeriesRead.isEmpty {
+            return String(format: String(localized: "BMW_SERIES_FROM_CAR"), bmwSeriesRead)
+        }
         if let series = BMWCatalog.bundled?.series(forChassis: bmwChassis) {
             return String(format: String(localized: "BMW_CHASSIS_SERIES"), series)
         }
@@ -119,10 +126,12 @@ struct ModuleScanView: View {
                     .buttonStyle(SecondaryButton())
             } else {
                 if ScanFamily.of(vin: session.vin) == .bmw {
-                    TextField("BMW_CHASSIS_PLACEHOLDER", text: $bmwChassis)
-                        .textInputAutocapitalization(.characters)
-                        .autocorrectionDisabled()
-                        .textFieldStyle(.roundedBorder)
+                    if bmwSeriesRead.isEmpty {
+                        TextField("BMW_CHASSIS_PLACEHOLDER", text: $bmwChassis)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                            .textFieldStyle(.roundedBorder)
+                    }
                     Text(bmwSeriesNote)
                         .font(.text(.footnote))
                         .foregroundStyle(Theme.inkSecondary)
@@ -132,7 +141,7 @@ struct ModuleScanView: View {
                 // costs far more bus time and is the deliberate second choice.
                 Button("VAG_SCAN_ALL") { session.runVAGScan(sweep: false) }
                     .buttonStyle(PrimaryButton())
-                    .disabled(!session.isLive)
+                    .disabled(!session.isLive || session.watchingSignals)
                 if !session.vagOtherMake {  // another make's scan already tries every standard address
                     Button("VAG_SCAN_SWEEP") { session.runVAGScan(sweep: true) }
                         .buttonStyle(SecondaryButton())
@@ -315,10 +324,12 @@ struct BMWModuleCard: View {
     let info: BMWModuleInfo
     let carVIN: String?
     @AppStorage(BMWCatalog.chassisKey) private var bmwChassis = ""
+    @AppStorage(BMWCatalog.readSeriesKey) private var bmwSeriesRead = ""
 
     /// The title came from the BMW catalogue (PSdZData) for the typed chassis code.
     private var fromCatalog: Bool {
-        guard let c = BMWCatalog.bundled, let series = c.series(forChassis: bmwChassis) else { return false }
+        guard let c = BMWCatalog.bundled,
+              let series = bmwSeriesRead.isEmpty ? c.series(forChassis: bmwChassis) : bmwSeriesRead else { return false }
         return c.label(series: series, address: Int(info.address)) == module.friendlyName
     }
 

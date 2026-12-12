@@ -4,8 +4,9 @@
 ///
 /// One address can hold several variants (0x10 on S18A: BDC_GW, BDC_GW2, BDC_GW3, …): the generations of that unit
 /// across the series. The car does not say which one it has (BMW units answer F197 with 7F 22 31), so the scan shows
-/// them as candidates. The series comes from the chassis code the user types (G20 -> S18A); BMW keeps addresses
-/// stable across generations, so the answering addresses cannot pick it.
+/// them as candidates. The series is read from the car (`22 10 0B`, I-level); when it does not give it, it comes from
+/// the chassis code the user types (G20 -> S18A). BMW keeps addresses stable across generations, so the answering
+/// addresses cannot pick it.
 import Foundation
 
 struct BMWVariant: Decodable, Equatable {
@@ -29,6 +30,31 @@ struct BMWVariant: Decodable, Equatable {
 struct BMWCatalog: Decodable {
     /// UserDefaults key of the chassis code the user typed on the Module scan screen (e.g. "G20").
     static let chassisKey = "bmwChassis"
+
+    /// UserDefaults key of the series the car itself gave in the last BMW scan ("S18A"); cleared when a scan starts.
+    static let readSeriesKey = "bmwSeriesRead"
+
+    /// `22 10 0B` "I-Stufe" to the gateway (BMW ODX `VCM_UDS`): 24 bytes, three 8-byte records that each start with
+    /// the main series in ASCII. The meaning of a record's other bytes is not in the ODX, so they are not shown.
+    static let iLevelRequest: [UInt8] = [0x22, 0x10, 0x0B]
+    static let gatewayAddresses: [UInt8] = [0x10, 0x40]
+
+    /// The series all filled records agree on; nil for an unknown layout.
+    static func series(fromILevels data: [UInt8], known: Set<String>) -> String? {
+        var found: Set<String> = []
+        for start in stride(from: 0, through: data.count - 8, by: 8) {
+            if let name = String(bytes: data[start..<(start + 4)], encoding: .ascii), known.contains(name) {
+                found.insert(name)
+            }
+        }
+        return found.count == 1 ? found.first : nil
+    }
+
+    /// The series in use: what the car said, else what the typed chassis code selects.
+    static var currentSeries: String? {
+        let d = UserDefaults.standard
+        return d.string(forKey: readSeriesKey) ?? bundled?.series(forChassis: d.string(forKey: chassisKey))
+    }
 
     struct Series: Decodable {
         let istep: String

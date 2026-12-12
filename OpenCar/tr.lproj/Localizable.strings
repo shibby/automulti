@@ -761,3 +761,13 @@
 "BMW_CHASSIS_SERIES" = "BMW kataloğu: seri %@. Her adres ECU adıyla gösterilir; aynı adreste birden fazla nesil varsa aday olarak listelenir.";
 "BMW_CATALOG_NAME_NOTE" = "Ad, bu kasa kodu için BMW kataloğundan (PSdZData) geliyor. Aynı adreste birden fazla nesil varsa hepsi listelenir — modül hangisi olduğunu söylemiyor.";
 "BMW_CHASSIS_HINT" = "Her adresi BMW ECU adıyla görmek için kasa kodunu girin (örn. G20, F30).";
+
+/* Signals learned on the desktop, and the BMW series read from the car */
+"BMW_SERIES_FROM_CAR" = "BMW serisi araçtan okundu: %@. Her adres ECU adıyla gösterilir.";
+"LEARNED_SIGNALS" = "Öğrenilen sinyaller";
+"LEARNED_SIGNALS_HINT" = "Kapı, kilit, far ve benzerleri; AutoMulti masaüstü uygulamasındaki Signal finder ile bulunur. Orada dışa aktarın, dosyayı burada içe aktarın.";
+"LEARNED_SIGNALS_UNVERIFIED" = "Bu serinin bir aracında öğrenildi. Güvenmeden önce her birini bu araçta bir kez deneyin.";
+"LEARNED_SIGNALS_WATCH" = "Canlı izle";
+"LEARNED_SIGNALS_STOP" = "Durdur";
+"LEARNED_SIGNALS_IMPORT" = "Sinyalleri içe aktar";
+"LEARNED_SIGNALS_BAD_FILE" = "Bu bir AutoMulti sinyal dosyası değil.";
