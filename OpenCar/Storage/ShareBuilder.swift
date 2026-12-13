@@ -271,7 +271,8 @@ enum ShareBuilder {
             traffic = VINRedaction.sanitize(traffic, vin: other)
         }
         // A fault snapshot can hold the paired phone's name or an address (`PrivateText`).
-        traffic = PrivateText.redactSnapshots(traffic)
+        // The owner's own uploads (an owner key) keep it.
+        if ShareSettings.ownerKey == nil { traffic = PrivateText.redactSnapshots(traffic) }
         // The app's own lines and the system's errors can name the adapter's address; the address of a box on
         // someone's local network, or the id iOS gave a peripheral, is not something the server needs.
         return traffic.map {
@@ -310,7 +311,8 @@ enum ShareBuilder {
     /// The returned value's presence is the signal that a scan was run: nil (so the key is omitted) only
     /// when `scanRan` is false, and an empty array — not nil — when a scan ran but no module answered.
     static func modulePayload(_ results: [VAGModuleResult], scanRan: Bool, vin: String?,
-                              otherVIN: String?) -> [SharePayload.Module]? {
+                              otherVIN: String?,
+                              ownerRaw: Bool = ShareSettings.ownerKey != nil) -> [SharePayload.Module]? {
         guard scanRan else { return nil }
         func maskText(_ s: String?) -> String? {
             guard var t = s else { return nil }
@@ -340,9 +342,10 @@ enum ShareBuilder {
                                                        aging: $0.aging, mileageKm: $0.mileageKm, date: $0.date)
                 }
                 let snap = m.snapshots[f.raw].map {
-                    SharePayload.ModuleDTC.Snapshot(
+                    let hex = UDSIdent.hex($0.raw, separator: " ")
+                    return SharePayload.ModuleDTC.Snapshot(
                         record: $0.record, identifiers: $0.identifiers, firstDID: $0.firstDID,
-                        raw: String(PrivateText.maskTextRuns(UDSIdent.hex($0.raw, separator: " ")).prefix(SharePayload.ModuleDTC.Snapshot.maxChars)))
+                        raw: String((ownerRaw ? hex : PrivateText.maskTextRuns(hex)).prefix(SharePayload.ModuleDTC.Snapshot.maxChars)))
                 }
                 return SharePayload.ModuleDTC(
                     code: f.code, raw: f.raw,

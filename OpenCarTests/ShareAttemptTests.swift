@@ -88,4 +88,13 @@ final class ShareAttemptTests: XCTestCase {
                        ["1904031790FF", PrivateText.redactedSnapshot, "19 06 03 17 93 FF", PrivateText.redactedSnapshot,
                         "19022D", "59 02 2D"])
     }
+
+    func testOwnerKeyIsTrimmedAndClearable() {
+        let before = ShareSettings.ownerKey
+        defer { ShareSettings.ownerKey = before }
+        ShareSettings.ownerKey = "  k123 \n"
+        XCTAssertEqual(ShareSettings.ownerKey, "k123")
+        ShareSettings.ownerKey = "   "
+        XCTAssertNil(ShareSettings.ownerKey)
+    }
 }

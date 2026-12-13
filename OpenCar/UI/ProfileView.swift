@@ -17,11 +17,14 @@ struct ProfileView: View {
     @State private var shareNotice: String?
     @AppStorage(VehicleSession.proModeKey) private var proMode = false
     @AppStorage(SessionResume.keepAwakeKey) private var keepAwake = true
+    @State private var versionTaps = 0
+    @State private var ownerKey = ShareSettings.ownerKey ?? ""
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 ScreenHeader(title: "Profile", detail: versionLine)
+                    .onTapGesture { versionTaps += 1 }
                 ScreenScroll {
                     VStack(alignment: .leading, spacing: Theme.section) {
                         identity
@@ -157,6 +160,18 @@ struct ProfileView: View {
                 Banner(message: shareNotice, tone: Theme.inkSecondary, icon: "info.circle")
                     .inset()
                     .padding(.top, 10)
+            }
+            if versionTaps >= 7 || !ownerKey.isEmpty {
+                // Developer only: the product owner's key, so their own test uploads are kept unmasked.
+                Panel {
+                    SecureField(text: $ownerKey) { Text(verbatim: "Owner key") }
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onSubmit { ShareSettings.ownerKey = ownerKey }
+                        .onChange(of: ownerKey) { _, v in ShareSettings.ownerKey = v }
+                        .frame(minHeight: Theme.tapTarget)
+                }
+                .padding(.top, 10)
             }
             Button("SHARE_DELETE") { confirmingShareDelete = true }
                 .buttonStyle(DestructiveButton())

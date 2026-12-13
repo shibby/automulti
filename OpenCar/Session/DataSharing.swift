@@ -175,6 +175,7 @@ enum ShareSettings {
     private static let enabledKey = "share.enabled"
     private static let installKey = "share.installID"
     private static let offersKey = "share.offersShown"
+    private static let ownerKeyKey = "share.ownerKey"
 
     static var enabled: Bool {
         get { UserDefaults.standard.bool(forKey: enabledKey) }
@@ -184,6 +185,20 @@ enum ShareSettings {
     static var offersShown: Int {
         get { UserDefaults.standard.integer(forKey: offersKey) }
         set { UserDefaults.standard.set(newValue, forKey: offersKey) }
+    }
+
+    /// The product owner's own key (entered in a hidden Profile field, never in the repo). Uploads made with it keep
+    /// the owner's own text (fault snapshots) unmasked; the API accepts that only if the key matches its secret.
+    static var ownerKey: String? {
+        get {
+            let k = UserDefaults.standard.string(forKey: ownerKeyKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (k?.isEmpty ?? true) ? nil : k
+        }
+        set {
+            let k = newValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let k, !k.isEmpty { UserDefaults.standard.set(k, forKey: ownerKeyKey) }
+            else { UserDefaults.standard.removeObject(forKey: ownerKeyKey) }
+        }
     }
 
     /// Made the first time it is needed, so an install that never shares never has one.
@@ -304,6 +319,7 @@ actor ShareUploader {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("gzip", forHTTPHeaderField: "Content-Encoding")
         request.setValue(DataSharing.userAgent, forHTTPHeaderField: "User-Agent")
+        if let key = ShareSettings.ownerKey { request.setValue(key, forHTTPHeaderField: "X-Owner-Key") }
         do {
             let (_, response) = try await session.upload(for: request, from: body)
             guard let http = response as? HTTPURLResponse else { return (nil, nil) }
