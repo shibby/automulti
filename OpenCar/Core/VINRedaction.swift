@@ -265,3 +265,89 @@ enum VINRedaction {
         }
     }
 }
+
+/// Text a control unit stored about the people around the car, kept out of what is shared.
+///
+/// A fault's snapshot (UDS 19 04, and VW's 19 06) is the unit's own record of the moment the fault was set, and
+/// on an infotainment or telematics unit that record is often text: the name of the phone that was paired, a
+/// Wi-Fi network, a Bluetooth or network address. A real BMW G20 head unit stored "<owner> iPhone'u" and the
+/// phone's MAC address that way (2026-12-13). Those describe the owner, not the car, so:
+///
+/// - in the shared module results, every run of four or more text bytes in a snapshot is masked (`XX`), the
+///   bytes around them kept;
+/// - in the traffic, the replies to a snapshot request are replaced by `[redacted:snapshot]`. The ISO-TP frames
+///   split the text, so it cannot be found and masked there.
+enum PrivateText {
+    static let redactedSnapshot = "[redacted:snapshot]"
+
+    private static let snapshotRequest = try! NSRegularExpression(pattern: "19(04|06)[0-9A-F]{8}$")
+
+    /// Whether a transmitted line asks for a fault snapshot or extended data (`19 04` / `19 06` + DTC + record).
+    static func isSnapshotRequest(_ text: String) -> Bool {
+        let n = text.uppercased().filter { $0.isHexDigit }
+        return snapshotRequest.firstMatch(in: n, range: NSRange(location: 0, length: (n as NSString).length)) != nil
+    }
+
+    /// Bytes as hex (space-separated or contiguous) with every run of 4+ text bytes (printable ASCII or UTF-8)
+    /// replaced by `XX`. Anything that is not hex bytes is returned unchanged.
+    static func maskTextRuns(_ hex: String) -> String {
+        let spaced = hex.contains(" ")
+        let tokens: [String]
+        if spaced {
+            tokens = hex.split(separator: " ").map(String.init)
+        } else {
+            guard hex.count % 2 == 0 else { return hex }
+            var t: [String] = []
+            var i = hex.startIndex
+            while i < hex.endIndex { let j = hex.index(i, offsetBy: 2); t.append(String(hex[i..<j])); i = j }
+            tokens = t
+        }
+        var bytes: [UInt8] = []
+        for t in tokens {
+            guard t.count == 2, let b = UInt8(t, radix: 16) else { return hex }
+            bytes.append(b)
+        }
+        let mask = textRuns(bytes)
+        let out = tokens.indices.map { mask[$0] ? "XX" : tokens[$0] }
+        return out.joined(separator: spaced ? " " : "")
+    }
+
+    /// True for each byte inside a run of at least four text bytes with at least two letters or digits.
+    static func textRuns(_ b: [UInt8]) -> [Bool] {
+        var text = [Bool](repeating: false, count: b.count)
+        var i = 0
+        while i < b.count {
+            let c = b[i]
+            if c >= 0x20 && c <= 0x7E { text[i] = true; i += 1; continue }
+            // A whole UTF-8 sequence (lead byte and its continuation bytes) counts as text.
+            let n = c >= 0xC2 && c <= 0xDF ? 1 : c >= 0xE0 && c <= 0xEF ? 2 : c >= 0xF0 && c <= 0xF4 ? 3 : 0
+            if n > 0, i + n < b.count, (1...n).allSatisfy({ b[i + $0] & 0xC0 == 0x80 }) {
+                for k in 0...n { text[i + k] = true }
+                i += n + 1
+                continue
+            }
+            i += 1
+        }
+        var mask = [Bool](repeating: false, count: b.count)
+        var start = 0
+        while start < b.count {
+            guard text[start] else { start += 1; continue }
+            var end = start
+            while end < b.count && text[end] { end += 1 }
+            let alnum = b[start..<end].filter { ($0 >= 0x30 && $0 <= 0x39) || ($0 | 0x20 >= 0x61 && $0 | 0x20 <= 0x7A) }.count
+            if end - start >= 4 && alnum >= 2 { for k in start..<end { mask[k] = true } }
+            start = end
+        }
+        return mask
+    }
+
+    /// Replies to a snapshot request, until the next transmitted line, become `[redacted:snapshot]`.
+    static func redactSnapshots(_ lines: [SharePayload.TrafficLine]) -> [SharePayload.TrafficLine] {
+        var hide = false
+        return lines.map { line in
+            var out = line
+            if line.dir == "tx" { hide = isSnapshotRequest(line.text) } else if line.dir == "rx" && hide { out.text = redactedSnapshot }
+            return out
+        }
+    }
+}

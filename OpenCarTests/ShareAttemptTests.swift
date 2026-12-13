@@ -55,4 +55,37 @@ final class ShareAttemptTests: XCTestCase {
         XCTAssertNil(old.record)
         XCTAssertEqual(old.traffic, p.traffic)
     }
+
+    // MARK: - Text a control unit stored about the owner (PrivateText)
+
+    /// The shape a BMW head unit stored (2026-12-13): a MAC address and a phone's name inside a fault snapshot.
+    func testSnapshotTextIsMasked() {
+        let name = Array("Ali iPhone\u{2019}u".utf8)
+        let bytes: [UInt8] = [0x01, 0x0C, 0x17, 0xEC] + Array("70:22:FE:5E:99:F0".utf8) + [0x17, 0xD5, 0x00, 0x00, 0x17, 0xD1]
+            + name + [0x17, 0x50, 0x77, 0x17, 0x51, 0x19]
+        let hex = bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
+        let masked = PrivateText.maskTextRuns(hex)
+        XCTAssertTrue(masked.hasPrefix("01 0C 17 EC XX"))
+        XCTAssertTrue(masked.hasSuffix("XX 17 50 77 17 51 19"))
+        XCTAssertFalse(masked.contains("37 30 3A") || masked.contains("69 50 68"), masked)
+        XCTAssertEqual(masked.split(separator: " ").count, bytes.count, "same length")
+        // Contiguous hex too; short or binary runs are kept.
+        XCTAssertEqual(PrivateText.maskTextRuns("0141424344"), "01XXXXXXXX")
+        XCTAssertEqual(PrivateText.maskTextRuns("01 17 50 77 17"), "01 17 50 77 17")
+        XCTAssertEqual(PrivateText.maskTextRuns("not hex"), "not hex")
+    }
+
+    func testSnapshotRepliesAreRedactedInTheTraffic() {
+        let lines: [SharePayload.TrafficLine] = [
+            .init(ts: "1", dir: "tx", text: "1904031790FF"),
+            .init(ts: "2", dir: "rx", text: "663F110605904031790 663F1216C010C17EC37"),
+            .init(ts: "3", dir: "tx", text: "19 06 03 17 93 FF"),
+            .init(ts: "4", dir: "rx", text: "59 06 03 17 93"),
+            .init(ts: "5", dir: "tx", text: "19022D"),
+            .init(ts: "6", dir: "rx", text: "59 02 2D"),
+        ]
+        XCTAssertEqual(PrivateText.redactSnapshots(lines).map(\.text),
+                       ["1904031790FF", PrivateText.redactedSnapshot, "19 06 03 17 93 FF", PrivateText.redactedSnapshot,
+                        "19022D", "59 02 2D"])
+    }
 }

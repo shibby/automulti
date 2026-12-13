@@ -270,6 +270,8 @@ enum ShareBuilder {
         if let other = capture.vin, other.uppercased() != vin?.uppercased() {
             traffic = VINRedaction.sanitize(traffic, vin: other)
         }
+        // A fault snapshot can hold the paired phone's name or an address (`PrivateText`).
+        traffic = PrivateText.redactSnapshots(traffic)
         // The app's own lines and the system's errors can name the adapter's address; the address of a box on
         // someone's local network, or the id iOS gave a peripheral, is not something the server needs.
         return traffic.map {
@@ -340,7 +342,7 @@ enum ShareBuilder {
                 let snap = m.snapshots[f.raw].map {
                     SharePayload.ModuleDTC.Snapshot(
                         record: $0.record, identifiers: $0.identifiers, firstDID: $0.firstDID,
-                        raw: String(UDSIdent.hex($0.raw, separator: " ").prefix(SharePayload.ModuleDTC.Snapshot.maxChars)))
+                        raw: String(PrivateText.maskTextRuns(UDSIdent.hex($0.raw, separator: " ")).prefix(SharePayload.ModuleDTC.Snapshot.maxChars)))
                 }
                 return SharePayload.ModuleDTC(
                     code: f.code, raw: f.raw,
