@@ -327,12 +327,35 @@ final class ShareV2Tests: XCTestCase {
                                              did: "0600", oldHex: "01 02", newHex: "03 04"))
         XCTAssertEqual(WriteJournal(url: journalURL).entries.count, 1)
 
-        try ReportBuilder.deleteEverything(db: db, journalURL: journalURL)
+        // The files kept per session beside the database: readings, spool, parts, pending and checkpoint copies,
+        // and the handled marker.
+        let files = ReportBuilder.SessionFiles(
+            readings: SessionReadings(directory: folder.appendingPathComponent("Readings")),
+            spool: folder.appendingPathComponent("traffic"),
+            parts: TrafficParts(directory: folder.appendingPathComponent("parts")),
+            pending: SharePending(directory: folder.appendingPathComponent("pending")),
+            journal: ShareJournal(file: folder.appendingPathComponent("journal.json")))
+        files.readings.add(.init(kind: "brand_read", at: "t", module: "m", ecu: nil, values: [], notes: nil), session: "s1")
+        let spool = try XCTUnwrap(TrafficSpool(name: "s1", directory: files.spool))
+        spool.append(at: Date(), dir: "tx", text: "0100")
+        spool.close()
+        try files.parts.store("s1", spool: "s1", vin: nil, spoolDirectory: files.spool, scrub: { $0 })
+        let capture = ShareCapture.fromStore(sessionID: "s1", startedAt: Date())
+        try files.pending.save(capture)
+        try files.pending.saveCheckpoint(capture)
+        files.journal.markHandled("s1")
+
+        try ReportBuilder.deleteEverything(db: db, journalURL: journalURL, files: files)
 
         for table in ["vehicle_backups", "backup_modules", "backup_values"] {
             let n = try db.first("SELECT COUNT(*) AS n FROM \(table)")?["n"]?.intValue ?? -1
             XCTAssertEqual(n, 0, "\(table) must be empty after delete everything")
         }
         XCTAssertTrue(WriteJournal(url: journalURL).entries.isEmpty, "the write journal must be cleared")
+        XCTAssertTrue(files.readings.readings("s1").isEmpty)
+        XCTAssertFalse(TrafficSpool.exists("s1", directory: files.spool))
+        XCTAssertTrue(files.parts.sessions().isEmpty)
+        XCTAssertFalse(files.pending.holds("s1"))
+        XCTAssertFalse(files.journal.isHandled("s1"))
     }
 }

@@ -25,12 +25,16 @@ extension SharePayload {
             var error: String?
         }
 
+        /// The contract's `{tone, en, tr}`; `key`, `args` and `text` stay for readings stored before 2026-12-19
+        /// and for the report, which shows `text`.
         struct Note: Codable, Equatable {
             var tone: String
             var key: String
             var args: [String]?
             /// In the app's language when it was read.
             var text: String
+            var en: String?
+            var tr: String?
         }
     }
 }
@@ -71,6 +75,13 @@ final class SessionReadings: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         try? FileManager.default.removeItem(at: url(id))
+    }
+
+    /// Every session's readings ("Delete all data").
+    func purge() {
+        lock.lock()
+        defer { lock.unlock() }
+        try? FileManager.default.removeItem(at: directory)
     }
 
     private func load(_ id: String) -> [SharePayload.Reading] {
@@ -122,10 +133,20 @@ enum ReadingBuilder {
         let notes = ClutchHealth.notes(r, previous: previous).map { n in
             SharePayload.Reading.Note(
                 tone: "\(n.tone)", key: n.key, args: n.args.isEmpty ? nil : n.args,
-                text: String(format: String(localized: String.LocalizationValue(n.key)), arguments: n.args.map { $0 as CVarArg }))
+                text: String(format: String(localized: String.LocalizationValue(n.key)), arguments: n.args.map { $0 as CVarArg }),
+                en: noteText(n.key, n.args, language: "en"), tr: noteText(n.key, n.args, language: "tr"))
         }
         return .init(kind: "clutch_health", at: SharePayload.iso(r.at), module: ClutchHealth.moduleID,
                      ecu: "7E1", values: values, notes: notes)
+    }
+
+    /// A note in one of the app's two languages, from that language's own strings whatever the phone is set to.
+    /// Nil when the language's strings are not in the bundle (a unit test).
+    static func noteText(_ key: String, _ args: [String], language: String, bundle: Bundle = .main) -> String? {
+        guard let path = bundle.path(forResource: language, ofType: "lproj"), let lang = Bundle(path: path) else { return nil }
+        let format = lang.localizedString(forKey: key, value: nil, table: nil)
+        guard format != key else { return nil }
+        return String(format: format, arguments: args.map { $0 as CVarArg })
     }
 
     /// The module scan, one value per unit that answered: its name, part number and fault count. The full

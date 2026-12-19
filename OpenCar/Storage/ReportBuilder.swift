@@ -387,13 +387,44 @@ extension ReportBuilder {
     /// explicitly, children first. The write journal and its batch records are a file outside the database,
     /// so the file is removed too — otherwise "delete all my data" would leave the coding bytes of every
     /// write on the phone.
-    static func deleteEverything(db: Database = .shared, journalURL: URL? = WriteJournal.defaultURL) throws {
+    ///
+    /// The files kept per session beside the database go as well: the values read from the car
+    /// (`SessionReadings`), every line exchanged with the adapter (`TrafficSpool`), the scrubbed parts waiting
+    /// to be sent (`TrafficParts`), the copies of sessions not yet built (`SharePending`, checkpoints included)
+    /// and the list of sessions already handled for sharing.
+    static func deleteEverything(db: Database = .shared, journalURL: URL? = WriteJournal.defaultURL,
+                                 files: SessionFiles = .app) throws {
         try db.run("DELETE FROM backup_values")
         try db.run("DELETE FROM backup_modules")
         try db.run("DELETE FROM vehicle_backups")
         try db.run("DELETE FROM vehicles")
         try db.run("DELETE FROM app_settings")
         if let journalURL { try? FileManager.default.removeItem(at: journalURL) }
+        files.removeAll()
         try db.run("VACUUM")
+    }
+
+    /// Where a session's files live outside the database; a test hands in its own.
+    struct SessionFiles {
+        var readings: SessionReadings
+        var spool: URL
+        var parts: TrafficParts
+        var pending: SharePending
+        var journal: ShareJournal
+
+        static var app: SessionFiles {
+            SessionFiles(readings: .shared, spool: TrafficSpool.directory, parts: .shared, pending: SharePending(),
+                         journal: .shared)
+        }
+
+        func removeAll() {
+            readings.purge()
+            // An open session's spool keeps its handle and goes on writing to a file no longer listed: nothing
+            // finds it again, and the next contact starts a new one.
+            try? FileManager.default.removeItem(at: spool)
+            parts.purge()
+            pending.purge()
+            try? FileManager.default.removeItem(at: journal.handledFile)
+        }
     }
 }

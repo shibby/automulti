@@ -37,7 +37,12 @@ final class DataSharing: ObservableObject {
     private init() {
         enabled = ShareSettings.enabled
         uploader = ShareUploader(queue: queue, endpoint: Self.endpoint)
+        _ = Self.launchedAt
     }
+
+    /// When this run of the app began (as near as it can be told): a session that started before it and has no
+    /// end was left by an earlier run, never one of this run's.
+    nonisolated static let launchedAt = Date().timeIntervalSince1970
 
     // MARK: - Consent
 
@@ -82,14 +87,19 @@ final class DataSharing: ObservableObject {
         // Asked for here, before anything else: when the app is being suspended, this call is still inside
         // the scene-phase change, and a moment later it would be too late to ask.
         let time = BackgroundTime("share.send")
+        // Until it is built and queued, a launch or return flush must not take this session for one iOS ended
+        // (its checkpoint copy) or for an unshared one (the database): either would send a second, poorer copy.
+        ShareInFlight.shared.insert(capture.sessionID)
         Task.detached(priority: .utility) {
-            // The session ended normally: its checkpoint copy is replaced by the finished capture below.
-            pending.removeCheckpoint(capture.sessionID)
+            defer { ShareInFlight.shared.remove(capture.sessionID) }
             // To disk first (a moment), so that a suspension or a closed app during the build (seconds) does
             // not lose the session: what is left in `pending` is built at the next launch or return.
             let stored = capture.persistable(storedVIN: ShareBuilder.storedVIN(sessionID: capture.sessionID))
             do {
                 try pending.save(stored)
+                // The session ended normally: its checkpoint copy is replaced by the finished capture, and only
+                // once that is on disk, so that there is never a moment with neither.
+                pending.removeCheckpoint(capture.sessionID)
             } catch {
                 journal.record(capture.sessionID, .queued, "not saved before building: \(error.localizedDescription)")
             }
@@ -124,7 +134,13 @@ final class DataSharing: ObservableObject {
             // v4: every line of the contact, from its spool file, cut into parts that follow the session.
             var ready = fitted.payload
             let spool = capture.trafficFile ?? id
-            if TrafficSpool.exists(spool) {
+            if capture.fromStore, let kept = parts.meta(id) {
+                // Sent again from the database (the report, or found unshared) while its parts, cut when the
+                // session ended, are still waiting: those are the parts, not a second cut of the same spool.
+                ready.trafficParts = kept.of
+            } else if capture.fromStore, parts.isStoring(id) {
+                ready.trafficParts = nil
+            } else if TrafficSpool.exists(spool) {
                 let vin = payload.vehicle.vin
                 let n = (try? parts.store(id, spool: spool, vin: vin, scrub: ShareBuilder.partScrub(capture, vin: vin))) ?? 0
                 ready.trafficParts = n > 0 ? n : nil
@@ -133,6 +149,7 @@ final class DataSharing: ObservableObject {
             try queue.enqueue(payload)
             pending.remove(id)
             journal.record(id, .queued)
+            journal.markHandled(id)
         } catch {
             let tries = pending.recordFailure(id)
             if tries >= SharePending.maxTries {
@@ -173,6 +190,7 @@ final class DataSharing: ObservableObject {
         // Spool files of sessions never sent (sharing off, or the send gave up) are not kept for ever.
         TrafficSpool.purge(olderThan: TrafficParts.maxAge, keep: openSession)
         guard enabled else { return }
+        let launchedAt = Self.launchedAt
         let uploader = self.uploader
         let queue = self.queue
         let pending = self.pending
@@ -182,10 +200,14 @@ final class DataSharing: ObservableObject {
         Task.detached(priority: .utility) {
             // Sessions iOS ended before they could finish: their checkpoint copy, traffic and all.
             // A copy written just after its session ended normally (it raced the end) is stale: dropped.
-            for id in pending.adoptCheckpoints(except: openSession, skip: { journal.latest($0) != nil }) {
+            for id in pending.adoptCheckpoints(except: openSession,
+                                               skip: { journal.isHandled($0) || ShareInFlight.shared.contains($0) }) {
                 journal.record(id, .queued, "the app was closed before the session ended; sent from its checkpoint")
             }
             Self.buildPending(installID: installID, client: client, queue: queue, pending: pending, journal: journal)
+            // A session an earlier run never closed (killed before its first checkpoint) gets an end, so that
+            // it can be found below.
+            Self.closeDangling(except: openSession, startedBefore: launchedAt)
             // And any closed session with no copy at all and no share on record: from the database.
             Self.recoverUnshared(openSession: openSession, installID: installID, client: client,
                                  queue: queue, pending: pending, journal: journal)
@@ -193,8 +215,32 @@ final class DataSharing: ObservableObject {
         }
     }
 
+    /// Sessions an earlier run left without an end (`ended_at` NULL: the app was killed in the foreground
+    /// before any checkpoint) are closed at their last sample, or at their start when they have none. Never the
+    /// open session, and never one that started in this run. Returns how many were closed.
+    @discardableResult
+    nonisolated static func closeDangling(except openSession: String?, startedBefore: Double,
+                                          database: Database = .shared) -> Int {
+        guard let rows = try? database.query(
+            "SELECT id FROM diagnostic_sessions WHERE ended_at IS NULL AND started_at < ?", [.real(startedBefore)])
+        else { return 0 }
+        var closed = 0
+        for row in rows {
+            guard let id = row["id"]?.stringValue else { continue }
+            if let openSession, openSession.caseInsensitiveCompare(id) == .orderedSame { continue }
+            let changed = try? database.run(
+                """
+                UPDATE diagnostic_sessions SET ended_at = COALESCE(
+                  (SELECT MAX(ts) FROM telemetry_samples WHERE session_id = ?), started_at)
+                WHERE id = ? AND ended_at IS NULL
+                """, [.text(id), .text(id)])
+            if (changed ?? 0) > 0 { closed += 1 }
+        }
+        return closed
+    }
+
     /// Closed sessions on this phone that started while sharing was on, within the last 7 days, and that
-    /// were never queued, sent or skipped (no journal entry): built from the database, like "send again".
+    /// were never queued, sent or skipped (`ShareJournal.isHandled`): built from the database, like "send again".
     /// The safety net for a session ended in a way that took no copy (an app killed before its first
     /// checkpoint, or a version older than the checkpoint copies).
     nonisolated static func recoverUnshared(openSession: String?, installID: String, client: SharePayload.Client,
@@ -211,7 +257,8 @@ final class DataSharing: ObservableObject {
         for row in rows {
             guard let id = row["id"]?.stringValue, let started = row["started_at"]?.doubleValue else { continue }
             if let openSession, openSession.caseInsensitiveCompare(id) == .orderedSame { continue }
-            if journal.latest(id) != nil || pending.holds(id) || queued.contains(id.lowercased()) { continue }
+            if journal.isHandled(id) || ShareInFlight.shared.contains(id) || pending.holds(id)
+                || queued.contains(id.lowercased()) { continue }
             journal.record(id, .queued, "found unshared at launch; sent from the database (no traffic)")
             buildAndQueue(ShareCapture.fromStore(sessionID: id, startedAt: Date(timeIntervalSince1970: started)),
                           installID: installID, client: client, queue: queue, pending: pending, journal: journal)
@@ -514,25 +561,33 @@ actor ShareUploader {
     /// The full traffic of sessions the server already has, part by part. A part the server holds (201, or 200 for
     /// one it had) is removed; 404 means the session is not there yet, and the rest waits for the next pass.
     private func sendParts(now: Double = Date().timeIntervalSince1970) async {
-        let unsent = Set(queue.pending())
-        for id in parts.sessions() {
+        let queued = queue.pending()
+        let unsent = Set(queued.map { $0.lowercased() })
+        for folder in parts.sessions() {
             guard ShareSettings.enabled else { return }
-            if unsent.contains(id) { continue }  // the session itself goes first
-            guard let meta = parts.meta(id) else { parts.remove(id); continue }
+            guard let meta = parts.meta(folder) else {
+                // Being cut right now: its meta.json comes with the folder. Otherwise the folder is debris.
+                parts.removeIfDebris(folder)
+                continue
+            }
+            let id = Self.sessionID(folder: folder, meta: meta, queued: queued, journal: journal)
+            if unsent.contains(id.lowercased()) { continue }  // the session itself goes first
             if now - meta.createdAt > TrafficParts.maxAge {
-                parts.remove(id)
+                parts.remove(folder, cut: meta.cut)
                 journal.record(id, .failed, "full traffic not sent within 7 days")
                 continue
             }
             var stopped = false
-            for n in parts.waiting(id) {
-                guard let body = parts.part(id, n) else { parts.done(id, n); continue }
+            for n in parts.waiting(folder) {
+                guard let body = parts.part(folder, n) else { parts.done(folder, n, cut: meta.cut); continue }
                 let status = await sendPart(id, n, meta.of, meta.vin, body)
                 switch status {
                 case 200, 201:
-                    parts.done(id, n)
+                    parts.done(folder, n, cut: meta.cut)
                 case 400, 403, 413:
-                    parts.done(id, n)
+                    // Not split and sent again: the part count is fixed once the session announced it.
+                    parts.refused(folder, cut: meta.cut)
+                    parts.done(folder, n, cut: meta.cut)
                     journal.record(id, .failed, "traffic part \(n + 1) of \(meta.of) refused (HTTP \(status!))")
                 case nil:
                     return  // no answer: offline, the rest would fail the same way
@@ -541,12 +596,30 @@ actor ShareUploader {
                 }
                 if stopped { break }
             }
-            if !stopped, parts.waiting(id).isEmpty {
-                parts.remove(id)
-                if let spool = meta.spool { TrafficSpool.remove(spool) }
+            // A newer cut may have been swapped in meanwhile: it is that one's turn next pass.
+            guard !stopped, let latest = parts.meta(folder), latest.cut == meta.cut,
+                  parts.waiting(folder).isEmpty else { continue }
+            parts.remove(folder, cut: meta.cut)
+            if let spool = meta.spool { TrafficSpool.remove(spool) }
+            let refused = latest.refused ?? 0
+            if refused > 0 {
+                journal.record(id, .sent, "traffic incomplete: \(refused) of \(meta.of) part\(meta.of == 1 ? "" : "s") refused")
+            } else {
                 journal.record(id, .sent, "with its full traffic (\(meta.of) part\(meta.of == 1 ? "" : "s"))")
             }
         }
+    }
+
+    /// The id the session was sent under. A parts folder is named in lowercase, and the server compares ids as
+    /// they are: iOS stored sessions have uppercase UUIDs, contacts that were never stored lowercase ones. Cuts
+    /// made since 2026-12-19 carry it in their meta; for an older one, the queue's or the journal's spelling,
+    /// else an uppercase UUID (a stored session, which is what an older cut almost always is).
+    static func sessionID(folder: String, meta: TrafficParts.Meta, queued: [String], journal: ShareJournal) -> String {
+        if let id = meta.id, !id.isEmpty { return id }
+        if let q = queued.first(where: { $0.caseInsensitiveCompare(folder) == .orderedSame }) { return q }
+        if let known = journal.knownID(folder) { return known }
+        if UUID(uuidString: folder) != nil { return folder.uppercased() }
+        return folder
     }
 
     private static func put(session id: String, part: Int, of: Int, vin: String?, body: Data,
@@ -582,6 +655,22 @@ actor ShareUploader {
         } catch {
             return (nil, nil)
         }
+    }
+}
+
+/// Sessions whose end-of-session build is running (`DataSharing.sessionEnded`). Lowercased ids, under a lock:
+/// read from the flush's detached task, written from the main actor.
+final class ShareInFlight: @unchecked Sendable {
+    static let shared = ShareInFlight()
+    private let lock = NSLock()
+    private var ids: Set<String> = []
+
+    func insert(_ id: String) { lock.lock(); ids.insert(id.lowercased()); lock.unlock() }
+    func remove(_ id: String) { lock.lock(); ids.remove(id.lowercased()); lock.unlock() }
+    func contains(_ id: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return ids.contains(id.lowercased())
     }
 }
 

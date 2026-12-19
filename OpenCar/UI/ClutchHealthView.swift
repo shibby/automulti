@@ -24,7 +24,7 @@ struct ClutchHealthView: View {
                         guard let module else { return }
                         nothing = false
                         waiting = true
-                        session.readBrandRows(module, keys: ClutchHealth.keys)
+                        session.readBrandRows(module, keys: ClutchHealth.keys, record: false)
                     } label: {
                         if waiting, let p = session.brandProgress {
                             Text(String(format: String(localized: "CLUTCH_READING"), p.asked, p.total))

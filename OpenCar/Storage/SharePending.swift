@@ -193,6 +193,9 @@ final class ShareJournal {
         }
     }
 
+    /// A final outcome (sent, skipped, failed) also marks the session handled. `queued` does not: it is also
+    /// what a checkpoint copy that could not be saved, or a build to be tried again, records, and neither means
+    /// the session is on its way. The queue marks it itself (`markHandled`) once the payload is in.
     func record(_ sessionID: String, _ outcome: Outcome, _ detail: String? = nil,
                 now: Double = Date().timeIntervalSince1970) {
         lock.lock()
@@ -202,6 +205,7 @@ final class ShareJournal {
         if all.count > Self.keep { all.removeFirst(all.count - Self.keep) }
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(all) { try? data.write(to: file, options: [.atomic]) }
+        if outcome != .queued { writeHandled(sessionID, now: now) }
     }
 
     /// The latest outcome for one session, nil when it was never shared from this install.
@@ -211,10 +215,49 @@ final class ShareJournal {
         return read().last { $0.sessionID.caseInsensitiveCompare(sessionID) == .orderedSame }
     }
 
+    /// The id as it was recorded (its case kept), for a name that lost its case on the way (a folder name).
+    func knownID(_ sessionID: String) -> String? { latest(sessionID)?.sessionID }
+
     func clear() {
         lock.lock()
         defer { lock.unlock() }
         try? FileManager.default.removeItem(at: file)
+        try? FileManager.default.removeItem(at: handledFile)
+    }
+
+    // MARK: - Handled sessions
+
+    /// Sessions that were queued, sent or given up: never picked up again as unshared, nor shared again from a
+    /// checkpoint copy. Kept apart from the entries because those are capped at `keep`, and a busy week can
+    /// push a session's entry out while the session is still inside the 7 days `recoverUnshared` looks back:
+    /// it would be sent again. Lowercased ids with when they were marked; dropped after `handledAge`.
+    static let handledAge: Double = 8 * 24 * 3600
+
+    /// `handled.json` beside the journal.
+    var handledFile: URL { file.deletingLastPathComponent().appendingPathComponent("handled.json") }
+
+    func markHandled(_ sessionID: String, now: Double = Date().timeIntervalSince1970) {
+        lock.lock()
+        defer { lock.unlock() }
+        writeHandled(sessionID, now: now)
+    }
+
+    private func writeHandled(_ sessionID: String, now: Double) {
+        var all = readHandled().filter { now - $0.value <= Self.handledAge }
+        all[sessionID.lowercased()] = now
+        try? FileManager.default.createDirectory(at: handledFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(all) { try? data.write(to: handledFile, options: [.atomic]) }
+    }
+
+    func isHandled(_ sessionID: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return readHandled()[sessionID.lowercased()] != nil
+    }
+
+    private func readHandled() -> [String: Double] {
+        guard let data = try? Data(contentsOf: handledFile) else { return [:] }
+        return (try? JSONDecoder().decode([String: Double].self, from: data)) ?? [:]
     }
 
     private func read() -> [Entry] {

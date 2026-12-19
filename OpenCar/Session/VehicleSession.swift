@@ -1569,7 +1569,9 @@ final class VehicleSession: ObservableObject {
     /// only when the person continues. A control unit that answers nothing is given up after three rows
     /// and not asked again on this connection; a row the vehicle says it does not have (`7F 22 31`, or
     /// no data from a unit that answers) is not asked again either.
-    func readBrandRows(_ module: BrandModule, keys: [String]) {
+    /// `record`: whether the run goes into the session's readings as a `brand_read`. The clutch card records
+    /// its own `clutch_health` reading from the same answers, so it passes false: one read, one reading.
+    func readBrandRows(_ module: BrandModule, keys: [String], record: Bool = true) {
         guard let a = adapter, isLive, readingBrand == nil, !vagScanning, !keys.isEmpty else { return }
         let full = BrandRead.plan(module, headerLen: is29Bit ? 8 : 3,
                                   extendedSessionPermitted: WritePolicy.isAllowedWithoutApproval(BrandRead.extendedSession),
@@ -1626,8 +1628,13 @@ final class VehicleSession: ObservableObject {
                 return false
             }.count
             log.record(.info, "\(module.id): \(read) of \(asked) row(s) asked gave a value; \(remaining.count) left for the next run")
-            if let id = store.sessionID {
-                SessionReadings.shared.add(ReadingBuilder.brand(module, outcomes: result.outcomes, keys: keys,
+            // Only the rows this run asked: `result` also holds earlier runs' answers, and the rows skipped,
+            // left for later or cancelled here would otherwise be recorded again under this run's time.
+            let notAsked = Set(left)
+            let ran = Set(plan.ecus.flatMap { $0.steps + $0.extendedSteps }.map(\.parameter)).subtracting(notAsked)
+            if record, let id = store.sessionID, !ran.isEmpty {
+                SessionReadings.shared.add(ReadingBuilder.brand(module, outcomes: result.outcomes,
+                                                                keys: keys.filter(ran.contains),
                                                                 at: Date(), tr: isTurkish), session: id)
             }
             pollPaused = false

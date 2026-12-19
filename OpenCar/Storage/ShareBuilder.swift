@@ -226,7 +226,8 @@ enum ShareBuilder {
             SharePayload.Event(ts: SharePayload.iso($0), kind: "manual_shake", note: nil)
         }
 
-        let traffic = sanitizedTraffic(capture, vin: vin)
+        let nickname = nonEmpty(car["nickname"]?.stringValue)
+        let traffic = sanitizedTraffic(capture, vin: vin, names: [nickname].compactMap { $0 })
         let dtcReads = try db.query(
             "SELECT read_at, kinds, errors FROM dtc_snapshots WHERE session_id = ? ORDER BY read_at",
             [.text(capture.sessionID)]).map {
@@ -247,7 +248,7 @@ enum ShareBuilder {
         if capture.linesDropped > 0 { payload.truncated = true }
         if !dtcReads.isEmpty { payload.dtcReads = dtcReads }
         let readings = SessionReadings.shared.readings(capture.sessionID)
-        if !readings.isEmpty { payload.readings = readings }
+        if !readings.isEmpty { payload.readings = maskReadings(readings, vin: vin, otherVIN: capture.vin) }
 
         // MARK: Share v2 parts
         let startEpoch = head["started_at"]?.doubleValue ?? 0
@@ -299,7 +300,7 @@ enum ShareBuilder {
         if let vin, developerVINs.contains(vin.uppercased()) { return nil }
         let reason = cleanReason(capture)
         let stn = capture.identity["stn_version"]
-        let traffic = sanitizedTraffic(capture, vin: vin)
+        let traffic = sanitizedTraffic(capture, vin: vin, names: localNames(capture).personal)
         var payload = SharePayload(
             installID: installID, sessionID: capture.sessionID, client: client,
             session: .init(startedAt: SharePayload.iso(capture.startedAt), endedAt: SharePayload.iso(Date()),
@@ -329,46 +330,126 @@ enum ShareBuilder {
     }
 
     /// The session's lines, one for one, with the VIN's serial and the adapter's addresses taken out.
-    static func sanitizedTraffic(_ capture: ShareCapture, vin: String?) -> [SharePayload.TrafficLine] {
-        sanitize(capture.lines.map {
+    /// `names`: the person's own names for the car (its nickname), blanked in the app's own lines
+    /// ("known vehicle: <title>").
+    static func sanitizedTraffic(_ capture: ShareCapture, vin: String?, names: [String] = []) -> [SharePayload.TrafficLine] {
+        var scrubber = TrafficScrubber(capture, vin: vin, names: names)
+        return scrubber.apply(capture.lines.map {
             SharePayload.TrafficLine(ts: SharePayload.iso($0.at), dir: $0.dir, text: $0.text)
-        }, capture, vin: vin)
+        })
     }
 
     /// The same treatment for the full traffic sent in parts (`TrafficParts`), plus the local names the capture
-    /// blob blanks (adapter name, Wi-Fi host).
+    /// blob blanks (adapter name, Wi-Fi host). Called once per chunk of the spool file: what the redaction knows
+    /// (a VIN or snapshot request whose replies are still coming) is carried from one chunk to the next.
     static func partScrub(_ capture: ShareCapture, vin: String?) -> ([SharePayload.TrafficLine]) -> [SharePayload.TrafficLine] {
-        let names = [capture.identity["ble_device"], capture.identity["host"], capture.host].compactMap { $0 }.filter { !$0.isEmpty }
+        let local = localNames(capture)
+        var scrubber = TrafficScrubber(capture, vin: vin, names: local.personal)
         return { lines in
-            sanitize(lines, capture, vin: vin).map {
+            scrubber.apply(lines).map {
                 var l = $0
-                l.text = CapturePack.scrubIdentifiers(l.text, names: names)
+                l.text = CapturePack.scrubIdentifiers(l.text, names: local.adapter)
                 return l
             }
         }
     }
 
-    private static func sanitize(_ raw: [SharePayload.TrafficLine], _ capture: ShareCapture,
-                                 vin: String?) -> [SharePayload.TrafficLine] {
-        // The VIN as the car reported it in this session too, in case the stored one differs.
-        var traffic = VINRedaction.sanitize(raw, vin: vin)
-        if let other = capture.vin, other.uppercased() != vin?.uppercased() {
-            traffic = VINRedaction.sanitize(traffic, vin: other)
+    /// Names that are the person's, not the car's, for a capture whose stored rows may hold more than it does
+    /// (a session sent from the database has no identity of its own). `adapter`: the adapter's name and Wi-Fi
+    /// host, blanked in every line. `personal`: the car's nickname, blanked in the app's own lines.
+    static func localNames(_ capture: ShareCapture, database: Database = .shared) -> (adapter: [String], personal: [String]) {
+        var adapter = [capture.identity["ble_device"], capture.identity["host"], capture.host].compactMap { $0 }
+        var personal: [String] = []
+        var vehicleID: String?
+        if let head = try? database.first(
+            "SELECT vehicle_id, adapter_identity FROM diagnostic_sessions WHERE id = ?", [.text(capture.sessionID)]) {
+            vehicleID = head["vehicle_id"]?.stringValue
+            if let json = head["adapter_identity"]?.stringValue?.data(using: .utf8),
+               let stored = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any] {
+                adapter += ["ble_device", "host"].compactMap { stored[$0] as? String }
+            }
         }
-        // A fault snapshot can hold the paired phone's name or an address (`PrivateText`).
-        // The owner's own uploads (an owner key) keep it.
-        if ShareSettings.ownerKey == nil { traffic = PrivateText.redactSnapshots(traffic) }
-        // The app's own lines and the system's errors can name the adapter's address; the address of a box on
-        // someone's local network, or the id iOS gave a peripheral, is not something the server needs.
-        return traffic.map {
-            guard $0.dir != "tx", $0.dir != "rx" else { return $0 }
-            var l = $0
-            l.text = scrub(l.text, capture)
-            return l
+        let car: DBRow?
+        if let vehicleID {
+            car = try? database.first("SELECT nickname FROM vehicles WHERE id = ?", [.text(vehicleID)])
+        } else if let vin = VINRedaction.validVIN(capture.vin) {
+            car = try? database.first("SELECT nickname FROM vehicles WHERE upper(vin) = ?", [.text(vin)])
+        } else {
+            car = nil
+        }
+        if let nick = nonEmpty(car?["nickname"]?.stringValue) { personal.append(nick) }
+        func unique(_ a: [String]) -> [String] {
+            var out: [String] = []
+            for n in a where !n.isEmpty && !out.contains(n) { out.append(n) }
+            return out
+        }
+        return (unique(adapter), unique(personal))
+    }
+
+    /// The traffic redaction, kept across calls: the VIN passes (the stored VIN and the one the car reported),
+    /// the snapshot pass, and the local names in the app's own lines.
+    struct TrafficScrubber {
+        private let capture: ShareCapture
+        private let names: [String]
+        private var own: VINRedaction.Stream
+        private var other: VINRedaction.Stream?
+        private var snapshots: PrivateText.SnapshotRedactor?
+
+        init(_ capture: ShareCapture, vin: String?, names: [String] = []) {
+            self.capture = capture
+            // A name of one or two characters would blank half the hex in a line; such a name says nothing anyway.
+            self.names = names.filter { $0.count >= 3 }
+            own = VINRedaction.Stream(vin: vin)
+            // The VIN as the car reported it in this session too, in case the stored one differs.
+            if let o = capture.vin, o.uppercased() != vin?.uppercased() { other = VINRedaction.Stream(vin: o) }
+            // A fault snapshot can hold the paired phone's name or an address (`PrivateText`).
+            // The owner's own uploads (an owner key) keep it.
+            snapshots = ShareSettings.ownerKey == nil ? PrivateText.SnapshotRedactor() : nil
+        }
+
+        mutating func apply(_ raw: [SharePayload.TrafficLine]) -> [SharePayload.TrafficLine] {
+            var traffic = own.apply(raw)
+            if other != nil { traffic = other!.apply(traffic) }
+            if snapshots != nil { traffic = snapshots!.apply(traffic) }
+            // The app's own lines and the system's errors can name the adapter's address; the address of a box on
+            // someone's local network, or the id iOS gave a peripheral, is not something the server needs.
+            return traffic.map {
+                guard $0.dir != "tx", $0.dir != "rx" else { return $0 }
+                var l = $0
+                for n in names { l.text = l.text.replacingOccurrences(of: n, with: "[name]") }
+                l.text = ShareBuilder.scrub(l.text, capture)
+                return l
+            }
         }
     }
 
-    private static func scrub(_ text: String, _ capture: ShareCapture) -> String {
+    /// The values read from the car, with every VIN in them masked: a brand read of 22 F190 holds the VIN in
+    /// clear (`values[].text`). This car's serial is masked; any other VIN keeps its first eleven characters.
+    static func maskReadings(_ readings: [SharePayload.Reading], vin: String?, otherVIN: String?) -> [SharePayload.Reading] {
+        func m(_ s: String?) -> String? { s.map { VINRedaction.maskVINs(in: $0, vin: vin, otherVIN: otherVIN) } }
+        return readings.map { r in
+            var r = r
+            r.values = r.values.map { v in
+                var v = v
+                v.name = m(v.name)
+                v.text = m(v.text)
+                v.raw = m(v.raw)
+                v.error = m(v.error)
+                return v
+            }
+            r.notes = r.notes?.map { n in
+                var n = n
+                n.args = n.args?.map { m($0) ?? $0 }
+                n.text = m(n.text) ?? n.text
+                n.en = m(n.en)
+                n.tr = m(n.tr)
+                return n
+            }
+            return r
+        }
+    }
+
+    fileprivate static func scrub(_ text: String, _ capture: ShareCapture) -> String {
         var t = text
         for host in [capture.host, capture.identity["host"]] {
             if let host, !host.isEmpty { t = t.replacingOccurrences(of: host, with: "[host]") }

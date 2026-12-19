@@ -189,4 +189,100 @@ final class SharePendingTests: XCTestCase {
         for id in ["running", "waiting", "old", "before", "sim", "open-no-end"] { XCTAssertNil(journal.latest(id)) }
         XCTAssertEqual(journal.latest("shared")?.outcome, .sent)
     }
+
+    // MARK: - Review fixes (2026-12-19)
+
+    /// The journal keeps 200 entries; a busy week can push a session out while it is still inside the 7 days the
+    /// unshared scan looks back. The handled marker is not capped, and only final outcomes and a queued payload set it.
+    func testAHandledSessionStaysHandledAfterItsJournalEntryIsPushedOut() {
+        let journal = ShareJournal(file: dir.appendingPathComponent("journal.json"))
+        let now = Date().timeIntervalSince1970
+        journal.record("S1", .sent, now: now)
+        XCTAssertTrue(journal.isHandled("s1"))
+        for i in 0..<(ShareJournal.keep + 5) { journal.record("n\(i)", .skipped, now: now) }
+        XCTAssertNil(journal.latest("s1"))
+        XCTAssertTrue(journal.isHandled("S1"))
+        // A checkpoint copy that could not be saved, or a build to be tried again, is not on its way.
+        journal.record("cp", .queued, "checkpoint copy not saved: disk full", now: now)
+        XCTAssertFalse(journal.isHandled("cp"))
+        journal.markHandled("cp", now: now)
+        XCTAssertTrue(journal.isHandled("cp"))
+        // Marks older than 8 days are dropped at the next write.
+        journal.markHandled("old", now: now - ShareJournal.handledAge - 60)
+        journal.markHandled("new", now: now)
+        XCTAssertFalse(journal.isHandled("old"))
+        journal.clear()
+        XCTAssertFalse(journal.isHandled("S1"))
+    }
+
+    /// The unshared scan and the checkpoint adoption go by the handled marker, and skip a session whose end is
+    /// being built right now; a failed checkpoint write leaves the session to be found.
+    func testRecoveryGoesByTheHandledMarker() throws {
+        let path = dir.appendingPathComponent("db.sqlite").path
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let db = Database(path: path)
+        try db.open()
+        defer { db.close() }
+        _ = try db.run("INSERT INTO vehicles (id, created_at, updated_at, manufacturer, model) VALUES ('v', 0, 0, 'Audi', 'A3')")
+        let now = 10_000_000.0
+        for (k, id) in ["evicted", "cpfail", "building"].enumerated() {
+            _ = try db.run("INSERT INTO diagnostic_sessions (id, vehicle_id, started_at, ended_at, data_source) VALUES (?, 'v', ?, ?, 'vehicle')",
+                           [.text(id), .real(now - 3000 + Double(k)), .real(now - 2000)])
+        }
+        let pending = SharePending(directory: dir.appendingPathComponent("pending"))
+        let queue = ShareQueue(directory: dir.appendingPathComponent("queue"))
+        let journal = ShareJournal(file: dir.appendingPathComponent("journal.json"))
+        journal.markHandled("evicted")                                   // its entry is gone, the marker is not
+        journal.record("cpfail", .queued, "checkpoint copy not saved: disk full")
+        ShareInFlight.shared.insert("BUILDING")
+        defer { ShareInFlight.shared.remove("building") }
+
+        let wasOn = ShareSettings.enabled, wasSince = ShareSettings.enabledSince
+        defer { ShareSettings.enabled = wasOn; ShareSettings.enabledSince = wasSince }
+        ShareSettings.enabled = true
+        ShareSettings.enabledSince = now - 5000
+        DataSharing.recoverUnshared(openSession: nil, installID: "i", client: .init(appVersion: "t", osVersion: "t", locale: "tr"),
+                                    queue: queue, pending: pending, journal: journal, now: now, database: db)
+        XCTAssertNil(journal.latest("evicted"))
+        XCTAssertNil(journal.latest("building"))
+        // Picked up: its entry is no longer the failed checkpoint's.
+        XCTAssertNotNil(journal.latest("cpfail"))
+        XCTAssertFalse(journal.latest("cpfail")?.detail == "checkpoint copy not saved: disk full")
+
+        // Checkpoint copies: one handled (stale), one being built, one to adopt.
+        try pending.saveCheckpoint(capture("evicted"))
+        try pending.saveCheckpoint(capture("building"))
+        try pending.saveCheckpoint(capture("killed"))
+        let moved = pending.adoptCheckpoints(except: nil, skip: { journal.isHandled($0) || ShareInFlight.shared.contains($0) })
+        XCTAssertEqual(moved, ["killed"])
+        XCTAssertFalse(pending.holds("evicted"))
+    }
+
+    /// A session an earlier run never closed (killed in the foreground before any checkpoint) is closed at its
+    /// last sample, or its start; the open session and this run's sessions are left alone.
+    func testDanglingSessionsAreClosedAtTheirLastSample() throws {
+        let path = dir.appendingPathComponent("db.sqlite").path
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let db = Database(path: path)
+        try db.open()
+        defer { db.close() }
+        _ = try db.run("INSERT INTO vehicles (id, created_at, updated_at, manufacturer, model) VALUES ('v', 0, 0, 'Audi', 'A3')")
+        for (id, start) in [("with-samples", 100.0), ("no-samples", 200.0), ("OPEN", 300.0), ("this-run", 2_000.0)] {
+            _ = try db.run("INSERT INTO diagnostic_sessions (id, vehicle_id, started_at, data_source) VALUES (?, 'v', ?, 'vehicle')",
+                           [.text(id), .real(start)])
+        }
+        _ = try db.run("INSERT INTO diagnostic_sessions (id, vehicle_id, started_at, ended_at, data_source) VALUES ('ended', 'v', 50, 60, 'vehicle')")
+        for ts in [110.0, 150.0, 130.0] {
+            _ = try db.run("INSERT INTO telemetry_samples (session_id, signal, ts, value) VALUES ('with-samples', 'rpm', ?, 800)", [.real(ts)])
+        }
+        XCTAssertEqual(DataSharing.closeDangling(except: "open", startedBefore: 1_000, database: db), 2)
+        func end(_ id: String) throws -> Double? {
+            try db.first("SELECT ended_at FROM diagnostic_sessions WHERE id = ?", [.text(id)])?["ended_at"]?.doubleValue
+        }
+        XCTAssertEqual(try end("with-samples"), 150)
+        XCTAssertEqual(try end("no-samples"), 200)
+        XCTAssertNil(try end("OPEN"))
+        XCTAssertNil(try end("this-run"))
+        XCTAssertEqual(try end("ended"), 60)
+    }
 }

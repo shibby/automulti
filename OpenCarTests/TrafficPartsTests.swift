@@ -146,4 +146,188 @@ final class TrafficPartsTests: XCTestCase {
         XCTAssertEqual(reading.values.first { $0.request == "221062" }?.error, "no value")
         XCTAssertFalse((reading.notes ?? []).isEmpty)
     }
+
+    // MARK: - Review fixes (2026-12-19)
+
+    /// The parts folder is lowercased; the session was sent with its id as it is (an iOS stored session's is an
+    /// uppercase UUID) and the server compares ids as they are. Every part used to be answered 404.
+    func testPartsGoUnderTheSessionsOwnIdCaseAndAll() async throws {
+        try spool(10).close()
+        let parts = TrafficParts(directory: dir.appendingPathComponent("parts"))
+        let sid = "6F1C2B9A-1111-4222-8333-ABCDEF012345"
+        try parts.store(sid, spool: "contact", vin: nil, spoolDirectory: spoolDir, scrub: { $0 })
+        XCTAssertEqual(parts.sessions(), [sid.lowercased()])
+        XCTAssertEqual(parts.meta(sid)?.id, sid)
+
+        // A cut made before the id was kept: its meta has none.
+        let legacy = "0A1B2C3D-1111-4222-8333-ABCDEF012345"
+        try parts.store(legacy, spool: "contact", vin: nil, spoolDirectory: spoolDir, scrub: { $0 })
+        let metaURL = parts.directory.appendingPathComponent(legacy.lowercased()).appendingPathComponent("meta.json")
+        var old = try XCTUnwrap(parts.meta(legacy))
+        old.id = nil
+        old.cut = nil
+        try JSONEncoder().encode(old).write(to: metaURL)
+
+        // The session itself is still queued (under its uppercase id) and gets no answer: its parts wait,
+        // whatever the case of the folder. The older cut goes, under an uppercase id.
+        let queue = ShareQueue(directory: dir.appendingPathComponent("queue"))
+        var p = SharePayload(
+            installID: UUID().uuidString, sessionID: sid, client: .init(appVersion: "1", osVersion: "1", locale: "tr"),
+            session: .init(startedAt: "2026-12-18T10:00:00Z", dataSource: "vehicle"), adapter: .init(),
+            vehicle: .init(calibrationIDs: [], cvns: []),
+            ecus: [], capabilities: [], dtcs: [], samples: [], events: [], traffic: [])
+        p.trafficParts = 1
+        try queue.enqueue(p)
+        let journal = ShareJournal(file: dir.appendingPathComponent("journal.json"))
+        actor Seen { var ids: [String] = []; func add(_ id: String) { ids.append(id) } }
+        let seen = Seen()
+        let offline = ShareUploader(queue: queue, journal: journal, send: { _ in (nil, nil) }, parts: parts,
+                                    sendPart: { id, _, _, _, _ in await seen.add(id); return 201 })
+        await offline.flush()
+        var ids = await seen.ids
+        XCTAssertEqual(ids, [legacy])
+        XCTAssertEqual(parts.waiting(sid), [0])
+
+        let online = ShareUploader(queue: queue, journal: journal, send: { _ in (201, nil) }, parts: parts,
+                                   sendPart: { id, _, _, _, _ in await seen.add(id); return 201 })
+        await online.flush()
+        ids = await seen.ids
+        XCTAssertEqual(ids, [legacy, sid], "the exact id the session was posted with")
+        XCTAssertTrue(parts.sessions().isEmpty)
+    }
+
+    func testAnOlderCutsIdIsTakenFromTheQueueOrJournalBeforeItIsGuessed() {
+        let journal = ShareJournal(file: dir.appendingPathComponent("journal.json"))
+        let meta = TrafficParts.Meta(of: 1, spool: nil, vin: nil, createdAt: 0)
+        let uuid = "0a1b2c3d-1111-4222-8333-abcdef012345"
+        XCTAssertEqual(ShareUploader.sessionID(folder: uuid, meta: meta, queued: [], journal: journal), uuid.uppercased())
+        journal.record(uuid, .queued)  // an attempt: its id is a lowercase UUID
+        XCTAssertEqual(ShareUploader.sessionID(folder: uuid, meta: meta, queued: [], journal: journal), uuid)
+        XCTAssertEqual(ShareUploader.sessionID(folder: uuid, meta: meta, queued: ["0A1B2C3D-1111-4222-8333-abcdef012345"],
+                                               journal: journal), "0A1B2C3D-1111-4222-8333-abcdef012345")
+        var withID = meta
+        withID.id = "Exact"
+        XCTAssertEqual(ShareUploader.sessionID(folder: "exact", meta: withID, queued: [], journal: journal), "Exact")
+    }
+
+    /// "Send again" cuts a session's spool a second time while the uploader may be sending the first cut. The new
+    /// cut is swapped in whole, and nothing done against the old cut removes any of the new one.
+    func testANewCutIsSwappedInWholeAndTheOldCutCannotTouchIt() throws {
+        try spool(10).close()
+        let parts = TrafficParts(directory: dir.appendingPathComponent("parts"))
+        try parts.store("s", spool: "contact", vin: nil, spoolDirectory: spoolDir, linesPerPart: 4, scrub: { $0 })
+        let first = try XCTUnwrap(parts.meta("s"))
+        XCTAssertEqual(parts.waiting("s"), [0, 1, 2])
+        try parts.store("s", spool: "contact", vin: nil, spoolDirectory: spoolDir, linesPerPart: 5, scrub: { $0 })
+        let second = try XCTUnwrap(parts.meta("s"))
+        XCTAssertFalse(first.cut == second.cut)
+        XCTAssertEqual(second.of, 2)
+        XCTAssertEqual(parts.waiting("s"), [0, 1])
+        parts.done("s", 0, cut: first.cut)
+        parts.remove("s", cut: first.cut)
+        XCTAssertEqual(parts.waiting("s"), [0, 1])
+        XCTAssertFalse(parts.isStoring("s"))
+        // Nothing is left of the cutting itself.
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: parts.directory.path)) ?? []
+        XCTAssertEqual(names, ["s"])
+        // A refused part is counted on the cut it belongs to.
+        parts.refused("s", cut: first.cut)
+        XCTAssertNil(parts.meta("s")?.refused)
+        parts.refused("s", cut: second.cut)
+        XCTAssertEqual(parts.meta("s")?.refused, 1)
+        // A folder with no meta.json and no cut running is debris; one with a meta is not.
+        try FileManager.default.createDirectory(at: parts.directory.appendingPathComponent("junk"), withIntermediateDirectories: true)
+        XCTAssertTrue(parts.removeIfDebris("junk"))
+        XCTAssertFalse(parts.removeIfDebris("s"))
+        XCTAssertEqual(parts.sessions(), ["s"])
+    }
+
+    /// A part the server refuses is dropped, and the session is not then said to have gone "with its full traffic".
+    func testARefusedPartIsNotReportedAsFullTraffic() async throws {
+        try spool(10).close()
+        let parts = TrafficParts(directory: dir.appendingPathComponent("parts"))
+        try parts.store("r1", spool: "contact", vin: nil, spoolDirectory: spoolDir, linesPerPart: 5, scrub: { $0 })
+        let queue = ShareQueue(directory: dir.appendingPathComponent("queue"))
+        let journal = ShareJournal(file: dir.appendingPathComponent("journal.json"))
+        actor Answers { var a: [Int] = [413, 201]; func next() -> Int { a.isEmpty ? 201 : a.removeFirst() } }
+        let answers = Answers()
+        let uploader = ShareUploader(queue: queue, journal: journal, send: { _ in (201, nil) }, parts: parts,
+                                     sendPart: { _, _, _, _, _ in await answers.next() })
+        await uploader.flush()
+        XCTAssertTrue(parts.sessions().isEmpty)
+        let last = try XCTUnwrap(journal.latest("r1"))
+        XCTAssertEqual(last.outcome, .sent)
+        XCTAssertTrue(last.detail?.contains("incomplete") == true)
+        XCTAssertFalse(last.detail?.contains("full traffic") == true)
+    }
+
+    /// The spool is read in chunks of 40 000 lines; a VIN or snapshot request at the end of one chunk still
+    /// hides the replies at the start of the next.
+    func testRedactionIsCarriedFromOnePartToTheNext() throws {
+        let wasKey = ShareSettings.ownerKey
+        ShareSettings.ownerKey = nil
+        defer { ShareSettings.ownerKey = wasKey }
+        let s = try XCTUnwrap(TrafficSpool(name: "carry", directory: spoolDir))
+        let lines: [(String, String)] = [
+            ("tx", "0100"), ("rx", "41 00 BE 3F A8 13"), ("tx", "22F190"),
+            ("rx", "10 14 62 F1 90 57 41 55"), ("rx", "21 5A 5A 5A 47 59 58 52"), ("tx", "19 04 01 23 45 01"),
+            ("rx", "59 04 01 23 45 2F 41 6C 69 27 73 20 69 50 68 6F 6E 65"), ("tx", "010C"), ("rx", "41 0C 1A F8"),
+        ]
+        for (k, l) in lines.enumerated() { s.append(at: Date(timeIntervalSince1970: Double(k)), dir: l.0, text: l.1) }
+        s.close()
+        let capture = ShareCapture(
+            sessionID: "carry", lines: [], marks: [], identity: [:], vin: nil, calibrationID: nil,
+            calibrationVerification: nil, respondingECUs: [], supportedPids: [], supportedMids: [],
+            moduleScanRan: false, startedAt: Date(timeIntervalSince1970: 0))
+        let scrub = ShareBuilder.partScrub(capture, vin: nil)
+        var out: [SharePayload.TrafficLine] = []
+        let parts = TrafficParts(directory: dir.appendingPathComponent("parts"))
+        let n = try parts.store("carry", spool: "carry", vin: nil, spoolDirectory: spoolDir, linesPerPart: 3,
+                                scrub: { let r = scrub($0); out += r; return r })
+        XCTAssertEqual(n, 3)
+        XCTAssertEqual(out.count, 9)
+        XCTAssertEqual(out[1].text, "41 00 BE 3F A8 13")
+        XCTAssertEqual(out[3].text, VINRedaction.redacted, "the VIN reply that opens the second part")
+        XCTAssertEqual(out[4].text, VINRedaction.redacted)
+        XCTAssertEqual(out[6].text, PrivateText.redactedSnapshot, "the snapshot reply that opens the third part")
+        XCTAssertEqual(out[8].text, "41 0C 1A F8")
+    }
+
+    /// The car's nickname is the person's: "known vehicle: <nickname>" is blanked, in the parts and inline. A
+    /// session sent from the database has no identity of its own; its stored row still names the adapter.
+    func testTheNicknameAndTheStoredAdapterNameAreBlanked() throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let db = Database(path: dir.appendingPathComponent("db.sqlite").path)
+        try db.open()
+        defer { db.close() }
+        _ = try db.run("INSERT INTO vehicles (id, created_at, updated_at, manufacturer, model, nickname) VALUES ('v', 0, 0, 'Audi', 'A3', 'Mavi Kuş')")
+        _ = try db.run("INSERT INTO diagnostic_sessions (id, vehicle_id, started_at, data_source, adapter_identity) VALUES ('S', 'v', 0, 'vehicle', ?)",
+                       [.text("{\"ble_device\":\"IOS-Vlink\",\"elm_version\":\"ELM327 v1.5\"}")])
+        let capture = ShareCapture.fromStore(sessionID: "S", startedAt: Date(timeIntervalSince1970: 0))
+        let names = ShareBuilder.localNames(capture, database: db)
+        XCTAssertEqual(names.adapter, ["IOS-Vlink"])
+        XCTAssertEqual(names.personal, ["Mavi Kuş"])
+        var scrubber = ShareBuilder.TrafficScrubber(capture, vin: nil, names: names.personal)
+        let out = scrubber.apply([.init(ts: "t", dir: "info", text: "known vehicle: Mavi Kuş"),
+                                  .init(ts: "t", dir: "rx", text: "41 0C 1A F8")])
+        XCTAssertEqual(out[0].text, "known vehicle: [name]")
+        XCTAssertEqual(out[1].text, "41 0C 1A F8")
+    }
+
+    /// A brand read of 22 F190 holds the VIN in clear. This car's serial is masked, and so is any other VIN's.
+    func testVINsInReadingsAreMasked() {
+        let reading = SharePayload.Reading(
+            kind: "brand_read", at: "t", module: "m", ecu: nil,
+            values: [.init(key: "vin", request: "22F190", text: "WAUZZZGYXRA123456"),
+                     .init(key: "other", text: "VIN WVWZZZ1KZAW654321 stored"),
+                     .init(key: "hex", text: "0ABCDEF9876543210")],
+            notes: [.init(tone: "info", key: "k", text: "car WAUZZZGYXRA123456")])
+        let masked = ShareBuilder.maskReadings([reading], vin: "WAUZZZGYXRA123456", otherVIN: nil)[0]
+        XCTAssertEqual(masked.values[0].text, "WAUZZZGYXRA******")
+        XCTAssertEqual(masked.values[1].text, "VIN WVWZZZ1KZAW****** stored")
+        XCTAssertEqual(masked.values[2].text, "0ABCDEF9876543210", "a hex value is not a VIN")
+        XCTAssertEqual(masked.notes?.first?.text, "car WAUZZZGYXRA******")
+        // With no VIN known for the car, its own VIN is still masked as "a VIN".
+        XCTAssertEqual(ShareBuilder.maskReadings([reading], vin: nil, otherVIN: nil)[0].values[0].text, "WAUZZZGYXRA******")
+    }
 }

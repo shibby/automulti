@@ -76,22 +76,34 @@ enum VINRedaction {
 
     /// Both passes over a session's traffic. `vin` is what the vehicle reported, if anything.
     static func sanitize(_ lines: [SharePayload.TrafficLine], vin: String?) -> [SharePayload.TrafficLine] {
-        let serial = serial(of: vin)
-        let masks = serial.map(Masks.init)
-        var afterVINRequest = false
-        var seenTx = false
+        var stream = Stream(vin: vin)
+        return stream.apply(lines)
+    }
 
-        return lines.map { line in
+    /// `sanitize` over a traffic file read in chunks: whether the last request asked for the VIN is carried
+    /// from one chunk to the next, so a reply that starts a chunk is still redacted.
+    struct Stream {
+        private let masks: Masks?
+        private var afterVINRequest = false
+        private var seenTx = false
+
+        init(vin: String?) { masks = VINRedaction.serial(of: vin).map(Masks.init) }
+
+        mutating func apply(_ lines: [SharePayload.TrafficLine]) -> [SharePayload.TrafficLine] {
+            lines.map { apply($0) }
+        }
+
+        mutating func apply(_ line: SharePayload.TrafficLine) -> SharePayload.TrafficLine {
             var out = line
             switch line.dir {
             case "tx":
                 seenTx = true
-                afterVINRequest = isVINRequest(line.text)
+                afterVINRequest = VINRedaction.isVINRequest(line.text)
             case "rx":
                 // Every reply until the next request belongs to this request: a multi-ECU car answers once
                 // per ECU, and an adapter may split one answer over several reads.
-                if afterVINRequest || (!seenTx && looksLikeVINReply(line.text)) {
-                    out.text = redacted
+                if afterVINRequest || (!seenTx && VINRedaction.looksLikeVINReply(line.text)) {
+                    out.text = VINRedaction.redacted
                     return out
                 }
             default:
@@ -100,6 +112,34 @@ enum VINRedaction {
             if let masks { out.text = masks.apply(to: out.text, freeText: line.dir != "tx" && line.dir != "rx") }
             return out
         }
+    }
+
+    /// For decoded text (a reading's value or note): this car's serial masked as everywhere else, and any other
+    /// seventeen-character VIN in the text (another car's, or this car's when its VIN is not known) keeps its
+    /// first eleven characters and loses its serial. A run counts as a VIN only when it is exactly seventeen VIN
+    /// characters with at least one letter a hex string cannot hold, so a raw hex value is not taken for one.
+    static func maskVINs(in text: String, vin: String?, otherVIN: String? = nil) -> String {
+        var t = maskSerial(in: text, vin: vin)
+        if let other = otherVIN, other.uppercased() != vin?.uppercased() { t = maskSerial(in: t, vin: other) }
+        let chars = Array(t)
+        guard chars.count >= 17 else { return t }
+        func upper(_ c: Character) -> Character? { c.isASCII ? c.uppercased().first : nil }
+        func vinChar(_ c: Character) -> Bool { upper(c).map(isVINChar) ?? false }
+        var out = chars
+        var k = 0
+        while k < chars.count {
+            guard vinChar(chars[k]) else { k += 1; continue }
+            var end = k
+            while end < chars.count && vinChar(chars[end]) { end += 1 }
+            if end - k == 17, chars[k..<end].contains(where: { c in
+                guard let u = upper(c) else { return false }
+                return u.isLetter && !u.isHexDigit
+            }) {
+                for i in (k + 11)..<end { out[i] = "*" }
+            }
+            k = end
+        }
+        return String(out)
     }
 
     /// Precompiled once per session rather than per line: a session can hold a hundred thousand lines.
@@ -343,11 +383,21 @@ enum PrivateText {
 
     /// Replies to a snapshot request, until the next transmitted line, become `[redacted:snapshot]`.
     static func redactSnapshots(_ lines: [SharePayload.TrafficLine]) -> [SharePayload.TrafficLine] {
-        var hide = false
-        return lines.map { line in
-            var out = line
-            if line.dir == "tx" { hide = isSnapshotRequest(line.text) } else if line.dir == "rx" && hide { out.text = redactedSnapshot }
-            return out
+        var r = SnapshotRedactor()
+        return r.apply(lines)
+    }
+
+    /// `redactSnapshots` over a traffic file read in chunks: a snapshot request at the end of one chunk still
+    /// hides the replies that start the next.
+    struct SnapshotRedactor {
+        private var hide = false
+
+        mutating func apply(_ lines: [SharePayload.TrafficLine]) -> [SharePayload.TrafficLine] {
+            lines.map { line in
+                var out = line
+                if line.dir == "tx" { hide = PrivateText.isSnapshotRequest(line.text) } else if line.dir == "rx" && hide { out.text = PrivateText.redactedSnapshot }
+                return out
+            }
         }
     }
 }

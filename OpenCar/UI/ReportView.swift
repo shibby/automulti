@@ -276,7 +276,9 @@ struct ReportView: View {
                 Panel(inset: false) {
                     VStack(alignment: .leading, spacing: 0) {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(LocalizedStringKey("REPORT_READ_\(r.kind.uppercased())"))
+                            // Built as a String first: an interpolated LocalizedStringKey looks up "REPORT_READ_%@".
+                            let titleKey = "REPORT_READ_" + r.kind.uppercased()
+                            Text(LocalizedStringKey(titleKey))
                                 .font(.text(.subheadline, .semibold))
                                 .foregroundStyle(Theme.ink)
                             Text([r.module, r.ecu, Self.readTime(r.at)].compactMap { $0 }.joined(separator: " · "))
